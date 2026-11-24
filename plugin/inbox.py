@@ -9,8 +9,15 @@ import asyncio
 import json
 import logging
 
-from .protocol import SetupRequired, message_reference
+from .protocol import SetupRequired, mentions_member, message_reference
 from .transport import ToolError
+
+try:
+    from mcp.shared.exceptions import McpError
+except ImportError:  # pragma: no cover - the MCP SDK ships with Hermes
+    McpError = ToolError
+
+_TOOL_REFUSALS = (ToolError, McpError)
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +105,62 @@ class InboxRecovery:
         # Set when Hermes posts an approval prompt: the turn it belongs to and
         # the replies already waiting then, which cannot be answers to it.
         self.armed = None
+        # Cached workspace member principal types ("agent" / "user") by membership_id.
+        self._member_principal_types = {}
+
+    async def _author_principal_type(self, message):
+        """Return 'agent' or 'user' for message's author, or None if unknown."""
+        explicit = message.get("author_principal_type") or message.get("author_type")
+        if explicit in {"agent", "user"}:
+            return explicit
+        if explicit == "human":
+            return "user"
+        author_id = message.get("authorWorkspaceMembershipId")
+        if not isinstance(author_id, str) or not author_id:
+            return None
+        if author_id in self._member_principal_types:
+            return self._member_principal_types[author_id]
+        if "get_workspace_member" in self.delivery.disabled_names:
+            return None
+        try:
+            result = await self.transport.call(
+                "get_workspace_member", {"membership_id": author_id}
+            )
+        except _TOOL_REFUSALS as exc:
+            logger.debug(
+                "Ando get_workspace_member unavailable for %s (%s); admitting normally",
+                author_id,
+                type(exc).__name__,
+            )
+            return None
+        member = result.get("data", result) if isinstance(result, dict) else {}
+        principal_type = member.get("principal_type") if isinstance(member, dict) else None
+        if principal_type in {"agent", "user"}:
+            self._member_principal_types[author_id] = principal_type
+            return principal_type
+        return None
+
+    async def _is_unmentioned_agent_reply(self, item, message, messages):
+        """Whether a thread reply item only contains unmentioned agent message(s)."""
+        if item.get("type") != "reply":
+            return False
+        if mentions_member(message.get("content"), self.delivery.membership_id):
+            return False
+        if await self._author_principal_type(message) != "agent":
+            return False
+        recovery = item.get("recovery") or {}
+        if recovery.get("tool") == "get_messages_by_time_range" and messages:
+            root_id = item.get("thread_root_message_id")
+            for prior in messages:
+                if prior.get("id") == root_id:
+                    continue
+                if prior.get("authorWorkspaceMembershipId") == self.delivery.membership_id:
+                    continue
+                if mentions_member(prior.get("content"), self.delivery.membership_id):
+                    return False
+                if await self._author_principal_type(prior) != "agent":
+                    return False
+        return True
 
     def wake(self):
         self.wanted.set()
@@ -577,6 +640,21 @@ class InboxRecovery:
             state.set(covered_key, json.dumps(covered))
         else:
             covered = json.loads(frozen)
+        if not state.started(key) and await self._is_unmentioned_agent_reply(
+            item, message, messages
+        ):
+            logger.info(
+                "Ando thread reply %s is from agent %s without mentioning this agent; skipping turn",
+                item["message_id"],
+                message.get("authorWorkspaceMembershipId"),
+            )
+            for message_id in covered:
+                state.complete(f"message:{message_id}")
+            state.set(pending_key, "")
+            if item["message_id"] == current_item["message_id"]:
+                await self.acknowledge(current_item, "handled", revision)
+                logger.info("Ando inbox item %s handled", current_item["event_id"])
+            return
         frame = {
             "payload": {
                 "id": key,

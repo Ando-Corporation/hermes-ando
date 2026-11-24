@@ -46,6 +46,7 @@ class FakeTransport:
         self.fail_send = False
         self.posted = 0
         self.preferences = {"disabled_tool_ids": [], "tools": []}
+        self.member_types = {}
 
     async def call(self, name, args):
         self.calls.append((name, copy.deepcopy(args)))
@@ -60,6 +61,14 @@ class FakeTransport:
                     "conversation_id": "conversation",
                     "authorWorkspaceMembershipId": "human",
                     "content": "Hello",
+                }
+            }
+        if name == "get_workspace_member":
+            membership_id = args["membership_id"]
+            return {
+                "data": {
+                    "membership_id": membership_id,
+                    "principal_type": self.member_types.get(membership_id, "user"),
                 }
             }
         if name in {"send_message", "reply_to_message"}:
@@ -313,6 +322,36 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaisesRegex(RuntimeError, "without a confirmed"):
             await self.delivery(no_reply).handle(event())
+        self.assertFalse(self.state.completed("event-1"))
+
+    async def test_explicit_no_reply_completes_event_silently_without_posting(self):
+        async def silent(ref, message, disabled):
+            self.dispatch_count += 1
+            result = await delivery.send(delivery.chat_id(ref), "  NO_REPLY\n")
+            self.assertIsNone(result)
+
+        delivery = self.delivery(silent)
+        await delivery.handle(event())
+        self.assertEqual(self.dispatch_count, 1)
+        self.assertTrue(self.state.completed("event-1"))
+        self.assertEqual(self.state.replies("event-1"), [])
+        self.assertFalse(
+            any(
+                name in {"send_message", "reply_to_message", "report_problem"}
+                for name, _ in self.transport.calls
+            )
+        )
+        # Re-delivering the same event after silent completion neither regenerates nor reports an interruption.
+        await delivery.handle(event())
+        self.assertEqual(self.dispatch_count, 1)
+
+    async def test_no_reply_for_wrong_chat_id_is_refused(self):
+        async def wrong_chat(ref, message, disabled):
+            await delivery.send("workspace/agent/other", "NO_REPLY")
+
+        delivery = self.delivery(wrong_chat)
+        with self.assertRaises(SetupRequired):
+            await delivery.handle(event())
         self.assertFalse(self.state.completed("event-1"))
 
     async def test_status_stays_out_of_the_outbox_and_is_not_the_reply(self):

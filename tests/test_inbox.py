@@ -566,6 +566,147 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(logs.output), 1)
         self.assertIn("get_future_context", logs.output[0])
 
+    async def test_unmentioned_agent_thread_reply_is_handled_without_starting_turn(self):
+        self.delivery.allowed_users = {"*"}
+        self.transport.member_types["other-agent"] = "agent"
+        item = self.message_item(
+            event_id="inbox-agent-reply",
+            type="reply",
+            message_id="msg-agent-ack",
+            thread_root_message_id="root",
+        )
+        original = self.transport.call
+
+        async def agent_reply(name, args):
+            result = await original(name, args)
+            if name == "get_message":
+                result["data"]["authorWorkspaceMembershipId"] = "other-agent"
+                result["data"]["thread_root_id"] = "root"
+                result["data"]["content"] = "Sounds good, thanks!"
+            return result
+
+        self.transport.call = agent_reply
+        await self.inbox.handle(item)
+        self.assertEqual(self.turns, [])
+        self.assertTrue(self.state.completed("message:msg-agent-ack"))
+        self.assertEqual(self.transport.calls[-1][1]["state"], "handled")
+        self.assertFalse(
+            any(
+                name in {"send_message", "reply_to_message", "report_problem"}
+                for name, _ in self.transport.calls
+            )
+        )
+        # Member lookup is cached across subsequent replies from the same agent.
+        item2 = self.message_item(
+            event_id="inbox-agent-reply-2",
+            type="reply",
+            message_id="msg-agent-ack-2",
+            thread_root_message_id="root",
+        )
+        await self.inbox.handle(item2)
+        member_lookups = [
+            args for name, args in self.transport.calls if name == "get_workspace_member"
+        ]
+        self.assertEqual(member_lookups, [{"membership_id": "other-agent"}])
+
+    async def test_agent_thread_reply_that_mentions_this_agent_still_runs_turn(self):
+        self.delivery.allowed_users = {"*"}
+        self.transport.member_types["other-agent"] = "agent"
+        item = self.message_item(
+            event_id="inbox-agent-mention-reply",
+            type="reply",
+            message_id="msg-agent-mention",
+            thread_root_message_id="root",
+        )
+        original = self.transport.call
+
+        async def mentioned(name, args):
+            result = await original(name, args)
+            if name == "get_message" and args["message_id"] == "msg-agent-mention":
+                result["data"]["authorWorkspaceMembershipId"] = "other-agent"
+                result["data"]["thread_root_id"] = "root"
+                result["data"]["content"] = "<!workspace_membership:agent|Loki> can you check staging?"
+            return result
+
+        self.transport.call = mentioned
+        await self.inbox.handle(item)
+        self.assertEqual(len(self.turns), 1)
+        self.assertEqual(self.transport.calls[-1][1]["state"], "handled")
+
+    async def test_agent_mention_item_still_runs_turn(self):
+        self.delivery.allowed_users = {"*"}
+        self.transport.member_types["other-agent"] = "agent"
+        item = self.message_item(
+            event_id="inbox-agent-mention",
+            type="mention",
+            message_id="msg-agent-mention",
+            thread_root_message_id="root",
+        )
+        original = self.transport.call
+
+        async def agent_mention(name, args):
+            result = await original(name, args)
+            if name == "get_message" and args["message_id"] == "msg-agent-mention":
+                result["data"]["authorWorkspaceMembershipId"] = "other-agent"
+                result["data"]["thread_root_id"] = "root"
+                result["data"]["content"] = "Please follow up on this."
+            return result
+
+        self.transport.call = agent_mention
+        await self.inbox.handle(item)
+        self.assertEqual(len(self.turns), 1)
+        self.assertEqual(self.transport.calls[-1][1]["state"], "handled")
+
+    async def test_human_thread_reply_still_runs_turn(self):
+        self.delivery.allowed_users = {"*"}
+        self.transport.member_types["human"] = "user"
+        item = self.message_item(
+            event_id="inbox-human-reply",
+            type="reply",
+            message_id="msg-human-reply",
+            thread_root_message_id="root",
+        )
+        await self.inbox.handle(item)
+        self.assertEqual(len(self.turns), 1)
+        self.assertEqual(self.transport.calls[-1][1]["state"], "handled")
+
+    async def test_member_lookup_failure_admits_thread_reply_normally(self):
+        self.delivery.allowed_users = {"*"}
+        item = self.message_item(
+            event_id="inbox-unknown-author",
+            type="reply",
+            message_id="msg-unknown-author",
+            thread_root_message_id="root",
+        )
+        original = self.transport.call
+
+        async def no_member_tool(name, args):
+            if name == "get_workspace_member":
+                raise ToolError("unknown tool")
+            return await original(name, args)
+
+        self.transport.call = no_member_tool
+        await self.inbox.handle(item)
+        self.assertEqual(len(self.turns), 1)
+        self.assertEqual(self.transport.calls[-1][1]["state"], "handled")
+
+    async def test_silent_no_reply_turn_marks_inbox_item_handled_without_posting(self):
+        async def silent(ref, message, disabled):
+            self.turns.append(message)
+            await self.delivery.send(self.delivery.chat_id(ref), "NO_REPLY")
+
+        self.delivery.dispatch = silent
+        await self.inbox.handle(self.message_item())
+        self.assertEqual(len(self.turns), 1)
+        self.assertTrue(self.state.completed("message:message-2"))
+        self.assertEqual(self.transport.calls[-1][1]["state"], "handled")
+        self.assertFalse(
+            any(
+                name in {"send_message", "reply_to_message", "report_problem"}
+                for name, _ in self.transport.calls
+            )
+        )
+
 
 class ApprovalTransport(FakeTransport):
     """Inbox items in order: a request whose turn blocks on approval, then replies."""

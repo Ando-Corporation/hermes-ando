@@ -131,3 +131,23 @@ def approval_command(text):
     if text.split(" ", 1)[0].lower() in {"/approve", "/deny"}:
         return text
     return PLAIN_APPROVALS.get(text.lower())
+
+
+# Exact sentinel Hermes outputs when a turn should complete cleanly without
+# posting an Ando message (for example, an acknowledgement with nothing to add).
+SILENT_REPLY_TOKEN = "NO_REPLY"
+
+
+def is_silent_reply(content):
+    """Whether content is the explicit silent-completion sentinel."""
+    return isinstance(content, str) and content.strip() == SILENT_REPLY_TOKEN
+
+
+def mentions_member(content, membership_id):
+    """Whether Ando message markup explicitly mentions membership_id."""
+    if not isinstance(content, str) or not membership_id:
+        return False
+    return (
+        f"<!workspace_membership:{membership_id}|" in content
+        or f"<!workspace_membership:{membership_id}>" in content
+    )

@@ -165,6 +165,30 @@ class HermesContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.state.completed("event-1"))
         self.assertTrue(any(name == "send_message" for name, _ in self.transport.calls))
 
+    async def test_silent_no_reply_completes_through_real_hermes_lifecycle(self):
+        async def handler(incoming):
+            self.assertIn("NO_REPLY", incoming.channel_prompt or "")
+            return "NO_REPLY"
+
+        self.adapter.set_message_handler(handler)
+        await asyncio.wait_for(self.adapter._delivery.handle(event()), 5)
+        self.assertTrue(self.state.completed("event-1"))
+        self.assertEqual(self.state.replies("event-1"), [])
+        self.assertFalse(
+            any(
+                name in {"send_message", "reply_to_message", "report_problem"}
+                for name, _ in self.transport.calls
+            )
+        )
+        # Re-delivering after silent completion neither regenerates nor reports an interruption.
+        await asyncio.wait_for(self.adapter._delivery.handle(event()), 5)
+        self.assertFalse(
+            any(
+                name in {"send_message", "reply_to_message", "report_problem"}
+                for name, _ in self.transport.calls
+            )
+        )
+
     async def test_followups_share_session_and_other_threads_stay_isolated(self):
         keys = []
 

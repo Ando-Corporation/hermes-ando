@@ -4,7 +4,7 @@ import contextlib
 import logging
 
 from . import files
-from .protocol import SetupRequired, message_reference
+from .protocol import SetupRequired, is_silent_reply, message_reference
 from .transport import ToolError
 
 try:
@@ -132,6 +132,8 @@ class MessageDelivery:
         self.status_keys = {}
         # The newest message this turn posted, status or reply part.
         self.last_posted = None
+        # Set when the turn explicitly chooses to end silently (NO_REPLY).
+        self.silent_completed = False
 
     async def preferences(self):
         preferences = await self.transport.call(
@@ -340,6 +342,7 @@ class MessageDelivery:
         self.status_messages = set()
         self.status_keys = {}
         self.last_posted = None
+        self.silent_completed = False
         self.state.begin(ref["event_id"])
         logger.info(
             "Ando starting a Hermes turn for message %s in %s",
@@ -350,12 +353,17 @@ class MessageDelivery:
             await self.dispatch(ref, message, self.disabled_names)
             replies = self.state.replies(ref["event_id"])
             if any(not reply[3] for reply in replies) or (
-                not replies and not check_back
+                not replies and not check_back and not self.silent_completed
             ):
                 raise RuntimeError("Hermes finished without a confirmed Ando reply")
             self.state.complete(ref["event_id"])
             if replies:
                 logger.info("Ando replied to message %s", ref["message_id"])
+            elif self.silent_completed:
+                logger.info(
+                    "Ando turn on message %s ended silently without posting",
+                    ref["message_id"],
+                )
             else:
                 logger.info(
                     "Ando check-back on message %s ended with nothing to post",
@@ -366,6 +374,7 @@ class MessageDelivery:
             self.status_messages = set()
             self.status_keys = {}
             self.last_posted = None
+            self.silent_completed = False
 
     async def _report_interrupted(self, ref):
         """Report the stopped turn with report_problem, or None to post the notice.
@@ -434,7 +443,19 @@ class MessageDelivery:
             return args
         return {**args, "seen_through_message_id": self.last_posted}
 
+    def end_silently(self, chat_id):
+        """Mark the active turn intentionally complete without posting to Ando."""
+        ref = self.active
+        if ref is None or chat_id != self.chat_id(ref):
+            raise SetupRequired(
+                "Ando sends must reply to the active authorized conversation"
+            )
+        self.silent_completed = True
+
     async def send(self, chat_id, content):
+        if is_silent_reply(content):
+            self.end_silently(chat_id)
+            return None
         ref, tool, args = self._reply_call(chat_id, content)
         return await self._send_frozen(ref, tool, args)
 
