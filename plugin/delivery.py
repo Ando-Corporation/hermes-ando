@@ -157,7 +157,13 @@ class MessageDelivery:
         return self.disabled_names
 
     async def handle(
-        self, frame, history=None, event_key=None, preface=None, check_back=False
+        self,
+        frame,
+        history=None,
+        event_key=None,
+        preface=None,
+        check_back=False,
+        seen_through_message_id=None,
     ):
         """Answer one message. A follow-up on an already answered message (a
         Jam summary that became ready) passes its own event_key, so it is a
@@ -211,8 +217,7 @@ class MessageDelivery:
             raise SetupRequired(
                 "Ando message reading is disabled in Settings > Members"
             )
-        reply_tool = "reply_to_message" if ref["thread_id"] else "send_message"
-        if reply_tool in self.disabled_names:
+        if "reply_to_message" in self.disabled_names:
             raise SetupRequired("Ando replies are disabled in Settings > Members")
         directory = await self.transport.call(
             "list_conversations", {"conversation_ids": [ref["conversation_id"]]}
@@ -290,6 +295,7 @@ class MessageDelivery:
                 "Ando message %s: the Hermes turn stopped before replying; telling the member to ask again",
                 ref["message_id"],
             )
+        seen_key = self._seen_key(ref)
         stored = self.state.replies(ref["event_id"])
         if stored or self.state.pending_uploads(ref["event_id"]):
             # A prior process prepared a response. Resume its exact write, never regenerate it.
@@ -300,14 +306,22 @@ class MessageDelivery:
                 ref["event_id"],
                 can_upload="upload_attachment" not in self.disabled_names,
             ):
-                tool, target = self._reply_target(ref)
+                tool, target = self._resumed_target(ref)
                 self.state.prepare_reply(
                     ref["event_id"], ordinal, tool, {**target, **arguments}
                 )
-            self.last_posted = None
-            for ordinal, tool, arguments, message_id in self.state.replies(
-                ref["event_id"]
-            ):
+            replies = self.state.replies(ref["event_id"])
+            saved_seen = self.state.get(seen_key) or None
+            confirmed_ids = {
+                message_id for _, _, _, message_id in replies if message_id is not None
+            }
+            # Replay only trusts the watermark captured when the reply was generated.
+            # Preserve a saved watermark from a non-reply post (status/approval) over
+            # earlier confirmed parts, while advancing past every confirmed part when
+            # no newer non-reply watermark was saved.
+            preserve_saved = saved_seen is not None and saved_seen not in confirmed_ids
+            self.last_posted = saved_seen
+            for ordinal, tool, arguments, message_id in replies:
                 if tool in self.disabled_names:
                     raise SetupRequired(
                         "Ando replies are disabled in Settings > Members"
@@ -333,16 +347,22 @@ class MessageDelivery:
                         break
                     message_id = self._message_id(result)
                     self.state.sent(ref["event_id"], ordinal, message_id)
-                self.last_posted = message_id
+                    self._save_seen_through(ref, message_id)
+                    preserve_saved = False
+                elif not preserve_saved:
+                    self.last_posted = message_id
             self.last_posted = None
+            if self.state.get(seen_key):
+                self.state.set(seen_key, "")
             self.state.complete(ref["event_id"])
             return
         self.active = ref
         self.ordinal = 0
         self.status_messages = set()
         self.status_keys = {}
-        self.last_posted = None
+        self.last_posted = seen_through_message_id
         self.silent_completed = False
+        self._save_seen_through(ref)
         self.state.begin(ref["event_id"])
         logger.info(
             "Ando starting a Hermes turn for message %s in %s",
@@ -356,6 +376,8 @@ class MessageDelivery:
                 not replies and not check_back and not self.silent_completed
             ):
                 raise RuntimeError("Hermes finished without a confirmed Ando reply")
+            if self.state.get(seen_key):
+                self.state.set(seen_key, "")
             self.state.complete(ref["event_id"])
             if replies:
                 logger.info("Ando replied to message %s", ref["message_id"])
@@ -411,13 +433,22 @@ class MessageDelivery:
 
     @staticmethod
     def _reply_target(ref):
-        # Answer the message itself; Ando posts it in that message's thread.
+        # Answer the message itself, in channels and DMs alike; Ando posts it in
+        # that message's thread, starting one under a top-level message.
         # Naming the thread root instead tells Ando every reply after the root,
         # this message included, is one the agent missed, so the reply is held
         # and the frozen retry is held again on every pass.
-        if ref["thread_id"]:
-            return "reply_to_message", {"message_id": ref["message_id"]}
-        return "send_message", {"conversation_id": ref["conversation_id"]}
+        return "reply_to_message", {"message_id": ref["message_id"]}
+
+    def _resumed_target(self, ref):
+        # Files frozen before an upgrade finish where the turn's saved text
+        # went, so one answer never splits between the chat and a thread.
+        for _, tool, arguments, _ in self.state.replies(ref["event_id"]):
+            if tool == "send_message" and "conversation_id" in arguments:
+                return tool, {"conversation_id": arguments["conversation_id"]}
+            if tool == "reply_to_message" and "message_id" in arguments:
+                return tool, {"message_id": arguments["message_id"]}
+        return self._reply_target(ref)
 
     def _reply_call(self, chat_id, content, *, attachments=False):
         ref = self.active
@@ -433,6 +464,21 @@ class MessageDelivery:
         if isinstance(content, str) and content.strip():
             args["markdown_content"] = content
         return ref, tool, args
+
+    @staticmethod
+    def _seen_key(ref):
+        return f"seen_through:{ref['event_id']}"
+
+    def _save_seen_through(self, ref, message_id=None):
+        if message_id is not None:
+            self.last_posted = message_id
+        if ref is not None and self.last_posted:
+            self.state.set(self._seen_key(ref), self.last_posted)
+
+    def mark_seen_through(self, message_id):
+        """Persist a newer thread message consumed or posted during the active turn."""
+        if message_id:
+            self._save_seen_through(self.active, message_id)
 
     def _past_own_posts(self, tool, args):
         # Ando holds a thread reply when anything was posted after the message
@@ -469,6 +515,7 @@ class MessageDelivery:
             raise files.AttachmentFailed("Ando file uploads are disabled in Settings > Members")
         ref, tool, args = self._reply_call(chat_id, caption, attachments=True)
         local = files.local_files(paths)
+        self._save_seen_through(ref)
         reply = await files.upload_reply_files(
             self.transport, self.state, ref["event_id"], self.ordinal, local, caption
         )
@@ -481,6 +528,7 @@ class MessageDelivery:
         )
 
     async def _send_frozen(self, ref, tool, args):
+        self._save_seen_through(ref)
         args, message_id = self.state.prepare_reply(
             ref["event_id"], self.ordinal, tool, args
         )
@@ -489,7 +537,7 @@ class MessageDelivery:
             message_id = self._message_id(result)
             self.state.sent(ref["event_id"], self.ordinal, message_id)
         self.ordinal += 1
-        self.last_posted = message_id
+        self._save_seen_through(ref, message_id)
         return message_id
 
     async def send_status(self, chat_id, content, key=None):
@@ -505,12 +553,12 @@ class MessageDelivery:
                 await self.edit_status(chat_id, message_id, content)
                 return message_id
             self.status_keys.pop(key, None)
-        _, tool, args = self._reply_call(chat_id, content)
+        ref, tool, args = self._reply_call(chat_id, content)
         message_id = self._message_id(
             await self.transport.call(tool, self._past_own_posts(tool, args))
         )
         self.status_messages.add(message_id)
-        self.last_posted = message_id
+        self._save_seen_through(ref, message_id)
         if key is not None:
             self.status_keys[key] = message_id
         return message_id

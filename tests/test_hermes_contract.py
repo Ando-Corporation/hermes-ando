@@ -163,7 +163,7 @@ class HermesContractTests(unittest.IsolatedAsyncioTestCase):
         finish.set()
         await asyncio.wait_for(delivery, 5)
         self.assertTrue(self.state.completed("event-1"))
-        self.assertTrue(any(name == "send_message" for name, _ in self.transport.calls))
+        self.assertTrue(any(name == "reply_to_message" for name, _ in self.transport.calls))
 
     async def test_silent_no_reply_completes_through_real_hermes_lifecycle(self):
         async def handler(incoming):
@@ -197,12 +197,20 @@ class HermesContractTests(unittest.IsolatedAsyncioTestCase):
             return "reply"
 
         self.adapter.set_message_handler(handler)
-        for frame in [event(), event("e2", "m2"), event("e3", "m3", "root")]:
+        frames = [
+            event(),
+            # A follow-up in the thread the first reply started.
+            event("e2", "m2", "message-1"),
+            # A new top-level message starts its own thread and session.
+            event("e3", "m3"),
+            event("e4", "m4", "root"),
+        ]
+        for frame in frames:
             await asyncio.wait_for(self.adapter._delivery.handle(frame), 5)
             # Let the real base-class task release its guard after the lifecycle hook.
             await asyncio.sleep(0)
         self.assertEqual(keys[0], keys[1])
-        self.assertNotEqual(keys[1], keys[2])
+        self.assertEqual(len({keys[0], keys[2], keys[3]}), 3)
 
     async def test_registered_tier_keeps_ando_quiet_unless_the_operator_opts_in(self):
         if not hermes_has_display_tiers():
@@ -276,7 +284,7 @@ class HermesContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(edits, {"heartbeat": True, "status": True, "foreign": False})
         self.assertEqual(
             [(tool, args["markdown_content"]) for _, tool, args, _ in self.state.replies("event-1")],
-            [("send_message", "A real Hermes lifecycle reply")],
+            [("reply_to_message", "A real Hermes lifecycle reply")],
         )
         self.assertEqual(self.transport.posted, 2)
         self.assertTrue(self.state.completed("event-1"))

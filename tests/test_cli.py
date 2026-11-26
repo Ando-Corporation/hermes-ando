@@ -413,6 +413,54 @@ class LockResult(unittest.TestCase):
         self.assertTrue(lock_acquired(True))
 
 
+class RecoverCommand(unittest.IsolatedAsyncioTestCase):
+    async def test_recover_converts_retry_after_review_value_error_to_setup_required(self):
+        import types
+
+        config = {
+            "gateway": {
+                "platforms": {
+                    "ando": {
+                        "extra": {
+                            "workspace_id": "workspace",
+                            "membership_id": "agent",
+                        }
+                    }
+                }
+            }
+        }
+        hermes_cli = types.ModuleType("hermes_cli")
+        hermes_cli_config = types.ModuleType("hermes_cli.config")
+        hermes_cli_config.load_config = lambda: config
+        hermes_cli_config.save_config = lambda _cfg: None
+        gateway = types.ModuleType("gateway")
+        gateway_status = types.ModuleType("gateway.status")
+        gateway_status.acquire_scoped_lock = lambda *_args: True
+        gateway_status.release_scoped_lock = lambda *_args: None
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            with (
+                patch.dict(
+                    sys.modules,
+                    {
+                        "hermes_cli": hermes_cli,
+                        "hermes_cli.config": hermes_cli_config,
+                        "gateway": gateway,
+                        "gateway.status": gateway_status,
+                    },
+                ),
+                patch("plugin.cli.profile_home", return_value=home),
+                patch("plugin.cli.release_scoped_lock") as release,
+            ):
+                with self.assertRaisesRegex(
+                    SetupRequired, "without a prepared reply"
+                ):
+                    await execute(
+                        SimpleNamespace(operation="recover", event_id="missing-event")
+                    )
+        release.assert_called_once_with("ando", "workspace:agent")
+
+
 @unittest.skipUnless(
     os.environ.get("HERMES_SOURCE"),
     "Set HERMES_SOURCE for installed CLI dependency checks",

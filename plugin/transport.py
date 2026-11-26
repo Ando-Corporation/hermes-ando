@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 # What every connection names itself on MCP initialize; Ando compares it with
 # the published release to tell the installer when to update (plugin.yaml).
-CLIENT_INFO = {"name": "Ando Hermes", "version": "0.2.12"}
+CLIENT_INFO = {"name": "Ando Hermes", "version": "0.2.13"}
 
 # Realtime wakes the agent for its DMs and mentions, and every new socket
 # (at least every 15 minutes) sweeps the inbox, so this reconcile only catches
@@ -70,11 +70,21 @@ def _error_identifiers(result):
     )
 
 
-class ReplayExpired(SetupRequired):
-    """The server explicitly rejected only the realtime replay checkpoint."""
+class ReplayRejected(SetupRequired):
+    """The server refused the saved resume cursor, not the credential.
+
+    Ando answers 400 for every cursor it will not resume from (expired,
+    malformed, issued under another wake policy or subscription). The same
+    cursor is refused again on every retry and after a gateway restart, so a
+    receiver that stops here stays silent until someone clears its state.
+    """
 
 
-class ReplayPolicyChanged(SetupRequired):
+class ReplayExpired(ReplayRejected):
+    """The cursor is outside the server's replay window."""
+
+
+class ReplayPolicyChanged(ReplayRejected):
     """The agent's wake policy changed after this cursor was issued.
 
     The cursor can never be accepted again, but the credential is still valid,
@@ -82,19 +92,38 @@ class ReplayPolicyChanged(SetupRequired):
     """
 
 
-def _error_code(response):
+class RealtimeRejected(RuntimeError):
+    """Ando answered 400 to an open that carried no resume cursor.
+
+    Not a credential failure (those are 401/403/404), so the receiver keeps
+    retrying with backoff instead of going silent.
+    """
+
+
+_EXPIRED_REPLAY_CODES = {"cursor_too_old", "cursor_not_found"}
+# Express worded expiry this way under invalid_request; Convex uses the codes above.
+_EXPIRED_REPLAY_MESSAGE = "Realtime resume cursor is outside the 24-hour replay window."
+
+
+def _error_details(response):
+    """(code, message) from Ando's error body; either may be None."""
     try:
         detail = response.json()
     except ValueError:
-        return None
+        return None, None
     if not isinstance(detail, dict):
-        return None
-    if isinstance(detail.get("error_code"), str):
-        return detail["error_code"]
+        return None, None
     error = detail.get("error")
-    if isinstance(error, dict) and isinstance(error.get("code"), str):
-        return error["code"]
-    return None
+    code = detail.get("error_code")
+    message = None
+    if isinstance(error, dict):
+        if not isinstance(code, str):
+            code = error.get("code")
+        message = error.get("message")
+    return (
+        code if isinstance(code, str) else None,
+        message if isinstance(message, str) else None,
+    )
 
 
 def configured_server(name):
@@ -252,26 +281,27 @@ class AndoTransport:
             if self.connection
             else None,
         )
-        if cursor and response.status_code == 400:
-            if _error_code(response) == "wake_policy_changed":
-                raise ReplayPolicyChanged("Ando agent wake policy changed")
-            try:
-                detail = response.json()
-            except ValueError:
-                detail = None
-            error = detail.get("error") if isinstance(detail, dict) else None
-            if (
-                isinstance(error, dict)
-                and error.get("code") == "invalid_request"
-                and isinstance(error.get("message"), str)
-                and error["message"].startswith(
-                    "Realtime resume cursor is outside the 24-hour replay window."
+        if response.status_code == 400:
+            code, message = _error_details(response)
+            if not cursor:
+                raise RealtimeRejected(
+                    f"Ando realtime refused the connection request ({code or 'HTTP 400'})"
                 )
+            if code == "wake_policy_changed":
+                raise ReplayPolicyChanged("Ando agent wake policy changed")
+            if code in _EXPIRED_REPLAY_CODES or (
+                code == "invalid_request"
+                and message is not None
+                and message.startswith(_EXPIRED_REPLAY_MESSAGE)
             ):
                 raise ReplayExpired("Ando realtime replay window expired")
-        if response.status_code in {400, 401, 403, 404}:
+            raise ReplayRejected(
+                f"Ando realtime refused the saved resume cursor ({code or 'HTTP 400'}). "
+                "Reconnect explicitly; no messages were skipped."
+            )
+        if response.status_code in {401, 403, 404}:
             raise SetupRequired(
-                "Ando realtime authorization or replay was rejected. Reconnect explicitly; no messages were skipped."
+                "Ando realtime authorization was rejected. Reconnect explicitly; no messages were skipped."
             )
         if response.status_code != 200:
             raise RuntimeError(
@@ -322,11 +352,12 @@ async def receive_socket(socket, state, on_event):
                 logger.warning(
                     "Ando realtime event %s failed in the handler", payload.get("id")
                 )
-                await socket.send(
-                    json.dumps(
-                        {"envelope_id": envelope, "error": {"code": "handler_failed"}}
+                with contextlib.suppress(Exception):
+                    await socket.send(
+                        json.dumps(
+                            {"envelope_id": envelope, "error": {"code": "handler_failed"}}
+                        )
                     )
-                )
                 raise
             pending.add(envelope)
             await socket.send(json.dumps({"envelope_id": envelope}))
@@ -340,16 +371,16 @@ async def receive_socket(socket, state, on_event):
             state.set("cursor", frame["resume_cursor"])
             logger.debug("Ando realtime acknowledged %s", envelope)
         elif kind == "disconnect":
+            delay = frame.get("retry_after_seconds") or 0
             logger.info(
                 "Ando realtime disconnect (%s, retry after %ss)",
                 frame.get("reason"),
-                frame.get("retry_after_seconds", 0),
+                delay,
             )
             if isinstance(frame.get("resume_cursor"), str):
                 state.set("cursor", frame["resume_cursor"])
             if frame.get("reason") == "policy_violation":
                 raise SetupRequired("Ando realtime access was revoked")
-            delay = frame.get("retry_after_seconds", 0)
             return min(max(float(delay), 0), 60)
         else:
             raise SetupRequired(f"Unsupported Ando realtime frame type {kind!r}")
@@ -372,12 +403,19 @@ async def listen(transport, state, on_event, on_connected, wake=None):
             )
         state.set("cursor", None)
         ticket = await transport.ticket(None)
-    except ReplayExpired:
+    except ReplayRejected as exc:
         if wake is None or transport.connection is None:
             # Legacy realtime-only receivers have no authoritative inbox sweep.
             raise
-        # Invitation inbox claims/history remain the authority for pending work.
-        # Subscribe first, then sweep; do not discard delivery/outbox state.
+        # Invitation inbox claims/history remain the authority for pending work,
+        # so a cursor Ando will never accept again is dropped, whatever the
+        # reason. Subscribe first, then sweep; delivery/outbox state is kept.
+        logger.warning(
+            "Ando refused the saved realtime cursor (%s); reconnecting from now, "
+            "and the inbox sweep covers anything pending",
+            type(exc).__name__,
+        )
+        state.set("cursor", None)
         ticket = await transport.ticket(None)
     # The ticket floor is an authoritative initial checkpoint, not an event cursor.
     state.set("cursor", ticket["resume_cursor"])
@@ -447,6 +485,9 @@ async def receive_inbox(transport, state, inbox, on_connected):
                     type(exc).__name__,
                 )
             await asyncio.wait([worker], timeout=retry_after)
+            if worker.done():
+                await worker
+                raise RuntimeError("Ando inbox worker stopped")
     finally:
         tasks = [
             task

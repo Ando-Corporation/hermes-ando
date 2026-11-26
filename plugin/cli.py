@@ -432,6 +432,8 @@ async def execute(args):
                 )
                 try:
                     state.retry_after_review(args.event_id)
+                except ValueError as exc:
+                    raise SetupRequired(str(exc)) from None
                 finally:
                     state.close()
             finally:

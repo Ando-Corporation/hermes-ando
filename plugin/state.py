@@ -80,7 +80,11 @@ class DeliveryState:
             self.db.execute("INSERT INTO events VALUES (?, 0)", (event_id,))
 
     def retry_after_review(self, event_id):
-        if not self.started(event_id) or self.replies(event_id):
+        if (
+            not self.started(event_id)
+            or self.replies(event_id)
+            or self.pending_uploads(event_id)
+        ):
             raise ValueError(
                 "Only interrupted generation without a prepared reply can be retried"
             )

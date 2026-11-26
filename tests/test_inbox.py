@@ -172,7 +172,7 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
         await self.inbox.handle(newer)
         # The interrupted message gets its one notice, never a second generation;
         # the newer message keeps the claim for its own turn.
-        sends = [args for name, args in self.transport.calls if name == "send_message"]
+        sends = [args for name, args in self.transport.calls if name == "reply_to_message"]
         self.assertEqual(len(sends), 1)
         self.assertIn("Send it again", sends[0]["markdown_content"])
         self.assertTrue(self.state.completed("message:message-2"))
@@ -704,6 +704,249 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
             any(
                 name in {"send_message", "reply_to_message", "report_problem"}
                 for name, _ in self.transport.calls
+            )
+        )
+
+    async def test_threaded_approval_reply_advances_seen_through_before_answering(self):
+        original = self.transport.call
+
+        async def threaded(name, args):
+            result = await original(name, args)
+            if name == "get_message" and args["message_id"] == "message-approve":
+                result["data"]["thread_root_id"] = "root"
+                result["data"]["content"] = "/approve"
+            return result
+
+        self.transport.call = threaded
+        self.delivery.active = {
+            "event_id": "message:message-2",
+            "message_id": "message-2",
+            "conversation_id": "conversation",
+            "thread_id": "root",
+            "author_id": "human",
+            "kind": "channel",
+        }
+        self.delivery.last_posted = "status-prompt"
+        armed = ("message:message-2", set())
+        self.inbox.armed = armed
+
+        async def approval(ref, message):
+            async def answer():
+                await self.delivery.send_status(
+                    self.delivery.chat_id(self.delivery.active), "Approved"
+                )
+
+            return answer
+
+        self.inbox.approval = approval
+        item = {
+            "event_id": "inbox-approve",
+            "revision": "r1",
+            "type": "reply",
+            "conversation_id": "conversation",
+            "message_id": "message-approve",
+            "thread_root_message_id": "root",
+            "recovery": {"tool": "get_message", "arguments": {}},
+        }
+        consumed = await self.inbox.answer_approval(item, armed)
+        self.assertTrue(consumed)
+        await self.delivery.send(self.delivery.chat_id(self.delivery.active), "Done")
+        replies = [
+            args for name, args in self.transport.calls if name == "reply_to_message"
+        ]
+        self.assertEqual(len(replies), 2)
+        self.assertEqual(replies[0]["seen_through_message_id"], "message-approve")
+        self.assertEqual(replies[1]["seen_through_message_id"], "status-1")
+
+    async def test_approval_under_a_top_level_request_advances_seen_through(self):
+        # The reply to a top-level request starts a thread under it, so the
+        # approval prompt and the member's answer sit in that thread.
+        from plugin.protocol import message_reference
+
+        original = self.transport.call
+
+        async def threaded(name, args):
+            result = await original(name, args)
+            if name == "get_message" and args["message_id"] == "message-approve":
+                result["data"]["thread_root_id"] = "message-2"
+                result["data"]["content"] = "/approve"
+            return result
+
+        self.transport.call = threaded
+        ref = message_reference(
+            {
+                "payload": {
+                    "id": "message:message-2",
+                    "type": "message.created",
+                    "workspace_id": "workspace",
+                    "data": {
+                        "object": {
+                            "id": "message-2",
+                            "conversation_id": "conversation",
+                            "authorWorkspaceMembershipId": "human",
+                        }
+                    },
+                    "related": {"thread_root_message_id": None},
+                }
+            },
+            "workspace",
+            "agent",
+        )
+        self.assertEqual(ref["thread_id"], "message-2")
+        self.delivery.active = {**ref, "kind": "channel"}
+        self.delivery.last_posted = "status-prompt"
+        armed = ("message:message-2", set())
+        self.inbox.armed = armed
+
+        async def approval(ref, message):
+            async def answer():
+                pass
+
+            return answer
+
+        self.inbox.approval = approval
+        item = {
+            "event_id": "inbox-approve",
+            "revision": "r1",
+            "type": "reply",
+            "conversation_id": "conversation",
+            "message_id": "message-approve",
+            "thread_root_message_id": "message-2",
+            "recovery": {"tool": "get_message", "arguments": {}},
+        }
+        self.assertTrue(await self.inbox.answer_approval(item, armed))
+        await self.delivery.send(self.delivery.chat_id(self.delivery.active), "Done")
+        replies = [
+            args for name, args in self.transport.calls if name == "reply_to_message"
+        ]
+        self.assertEqual([args["message_id"] for args in replies], ["message-2"])
+        self.assertEqual(replies[0]["seen_through_message_id"], "message-approve")
+
+    async def test_threaded_rewake_seeds_seen_through_from_latest_fetched_reply(self):
+        original = self.transport.call
+
+        async def with_thread_replies(name, args):
+            if name == "get_thread_replies":
+                self.transport.calls.append((name, copy.deepcopy(args)))
+                return {
+                    "thread_root_message_id": "message-2",
+                    "items": [
+                        {"id": "reply-1", "content": "Earlier reply"},
+                        {"id": "reply-2", "content": "Latest reply"},
+                    ],
+                    "page": {"has_more": False, "next_cursor": None},
+                }
+            result = await original(name, args)
+            if name == "get_message":
+                result["data"]["authorWorkspaceMembershipId"] = "agent"
+            return result
+
+        self.transport.call = with_thread_replies
+        await self.inbox.handle_card_press(self.card_press_item())
+        self.assertEqual(len(self.turns), 1)
+        self.assertIn("Latest reply", self.turns[0]["content"])
+        thread_reads = [
+            args for name, args in self.transport.calls if name == "get_thread_replies"
+        ]
+        self.assertEqual(
+            thread_reads, [{"message_id": "message-2", "latest": True, "limit": 20}]
+        )
+        replies = [
+            args for name, args in self.transport.calls if name == "reply_to_message"
+        ]
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(replies[0]["message_id"], "message-2")
+        self.assertEqual(replies[0]["seen_through_message_id"], "reply-2")
+
+    async def test_threaded_rewake_replay_uses_captured_seen_through_not_unseen_newer_replies(
+        self,
+    ):
+        original = self.transport.call
+        thread_items = [{"id": "reply-1", "content": "Seen reply"}]
+
+        async def with_thread_replies(name, args):
+            if name == "get_thread_replies":
+                self.transport.calls.append((name, copy.deepcopy(args)))
+                return {
+                    "thread_root_message_id": "message-2",
+                    "items": list(thread_items),
+                    "page": {"has_more": False, "next_cursor": None},
+                }
+            result = await original(name, args)
+            if name == "get_message":
+                result["data"]["authorWorkspaceMembershipId"] = "agent"
+            return result
+
+        self.transport.call = with_thread_replies
+        self.transport.fail_send = True
+        with self.assertRaises(OSError):
+            await self.inbox.handle_card_press(self.card_press_item())
+        # A newer human reply arrives before replay; replay must not mask it.
+        thread_items.append({"id": "human-2", "content": "Wait, hold on"})
+        self.transport.fail_send = False
+        await self.inbox.handle_card_press(self.card_press_item())
+        self.assertEqual(len(self.turns), 1)
+        replies = [
+            args for name, args in self.transport.calls if name == "reply_to_message"
+        ]
+        self.assertEqual(len(replies), 2)
+        self.assertEqual(replies[0]["seen_through_message_id"], "reply-1")
+        self.assertEqual(replies[1]["seen_through_message_id"], "reply-1")
+
+    async def test_stale_pending_item_retires_when_current_recovery_is_revoked(self):
+        stale = self.message_item()
+        self.state.set("pending:inbox-1", json.dumps(stale))
+        revoked = self.message_item(recovery=None)
+        await self.inbox.handle(revoked)
+        self.assertEqual(self.turns, [])
+        self.assertFalse(any(name == "get_message" for name, _ in self.transport.calls))
+        self.assertEqual(self.state.get("pending:inbox-1"), "")
+        self.assertEqual(self.transport.calls[-1][1]["state"], "read")
+
+    async def test_grouped_item_sets_wanted_for_immediate_followup_sweep(self):
+        older = self.message_item(message_id="message-1")
+        newer = self.message_item(message_id="message-2")
+        self.state.set("pending:inbox-1", json.dumps(older))
+        self.inbox.wanted.clear()
+        await self.inbox.handle(newer)
+        self.assertTrue(self.inbox.wanted.is_set())
+        self.assertFalse(
+            any(
+                name == "acknowledge_agent_inbox_item" and args["state"] == "handled"
+                for name, args in self.transport.calls
+            )
+        )
+
+    async def test_grouped_unmentioned_agent_reply_sets_wanted_for_immediate_followup_sweep(
+        self,
+    ):
+        original = self.transport.call
+
+        async def agent_reply(name, args):
+            result = await original(name, args)
+            if name == "get_message" and args["message_id"] == "message-1":
+                result["data"]["authorWorkspaceMembershipId"] = "other-agent"
+                result["data"]["thread_root_id"] = "root"
+                result["data"]["content"] = "FYI update"
+            return result
+
+        self.transport.member_types["other-agent"] = "agent"
+        self.transport.call = agent_reply
+        older = self.message_item(
+            type="reply", message_id="message-1", thread_root_message_id="root"
+        )
+        newer = self.message_item(
+            type="reply", message_id="message-2", thread_root_message_id="root"
+        )
+        self.state.set("pending:inbox-1", json.dumps(older))
+        self.inbox.wanted.clear()
+        await self.inbox.handle(newer)
+        self.assertEqual(self.turns, [])
+        self.assertTrue(self.inbox.wanted.is_set())
+        self.assertFalse(
+            any(
+                name == "acknowledge_agent_inbox_item" and args["state"] == "handled"
+                for name, args in self.transport.calls
             )
         )
 

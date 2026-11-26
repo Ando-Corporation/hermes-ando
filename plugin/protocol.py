@@ -94,7 +94,11 @@ def message_reference(frame, workspace_id, membership_id):
         "message_id": obj["id"],
         "conversation_id": obj["conversation_id"],
         "author_id": obj["authorWorkspaceMembershipId"],
-        "thread_id": event.get("related", {}).get("thread_root_message_id"),
+        # The agent answers every message in its thread, so a top-level
+        # message is the root of the thread its reply starts. Follow-ups and
+        # approvals there then find this turn's Hermes session.
+        "thread_id": event.get("related", {}).get("thread_root_message_id")
+        or obj["id"],
     }
 
 

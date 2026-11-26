@@ -1,6 +1,7 @@
 """MessageDelivery with attachments: one durable reply per file batch, exactly once."""
 
 from pathlib import Path
+import json
 import sys
 import tempfile
 import unittest
@@ -80,9 +81,9 @@ class DeliveryFilesTests(unittest.IsolatedAsyncioTestCase):
         await delivery.handle(event())
         self.assertTrue(self.state.completed("event-1"))
         self.assertEqual(self.replies(), [
-            (0, "send_message", {"conversation_id": "conversation", "markdown_content": "Here is the report."}, "reply-1"),
-            (1, "send_message", {"conversation_id": "conversation", "file_ids": ["file-1"]}, "reply-1"),
-            (2, "send_message", {"conversation_id": "conversation", "file_ids": ["file-2", "file-3"],
+            (0, "reply_to_message", {"message_id": "message-1", "markdown_content": "Here is the report."}, "reply-1"),
+            (1, "reply_to_message", {"message_id": "message-1", "file_ids": ["file-1"]}, "reply-1"),
+            (2, "reply_to_message", {"message_id": "message-1", "file_ids": ["file-2", "file-3"],
                                  "markdown_content": "Charts"}, "reply-1"),
         ])
         uploads = [args for name, args in self.transport.calls if name == "upload_attachment"]
@@ -137,14 +138,51 @@ class DeliveryFilesTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.state.completed("event-1"))
         self.assertEqual(len([r for r in self.http.requests if r[0] == "PUT"]), puts_before)
         self.assertEqual(self.transport.sends - sends_before, 1)  # only the attachment reply
-        self.assertEqual(self.replies()[1][2], {"conversation_id": "conversation", "file_ids": ["file-1"]})
+        self.assertEqual(self.replies()[1][2], {"message_id": "message-1", "file_ids": ["file-1"]})
+
+    async def test_file_frozen_before_upgrade_follows_the_turns_saved_text(self):
+        # A version that posted top-level froze the text as send_message, then
+        # stopped mid-upload. The file must land beside that text, not in a thread.
+        async def crashes_after_put(ref, message, disabled):
+            chat = delivery.chat_id(ref)
+            await delivery.send(chat, "Report attached.")
+            original = self.state.uploaded
+
+            def die(*args):
+                raise KeyboardInterrupt
+            self.state.uploaded = die
+            try:
+                await delivery.send_files(chat, [(self.pdf, None)])
+            finally:
+                self.state.uploaded = original
+        delivery = self.delivery(crashes_after_put)
+        with self.assertRaises(KeyboardInterrupt):
+            await delivery.handle(event())
+        (_, _, saved, _), = self.state.replies("event-1")
+        legacy = {k: v for k, v in saved.items() if k != "message_id"}
+        legacy["conversation_id"] = "conversation"
+        self.state.db.execute(
+            "UPDATE replies SET tool = 'send_message', arguments = ? WHERE event_id = ? AND ordinal = 0",
+            (json.dumps(legacy), "event-1"),
+        )
+        self.state.db.commit()
+
+        async def must_not_run(*args):
+            raise AssertionError("the frozen turn must resume, not regenerate")
+        await self.delivery(must_not_run).handle(event())
+        self.assertTrue(self.state.completed("event-1"))
+        self.assertEqual(
+            [(tool, args.get("conversation_id"), args.get("message_id"))
+             for _, tool, args, _ in self.state.replies("event-1")],
+            [("send_message", "conversation", None), ("send_message", "conversation", None)],
+        )
 
     async def test_media_only_crash_before_any_reply_resumes_instead_of_needing_recovery(self):
         self.state.begin("event-1")
         self.state.prepare_upload("event-1", 0, _intent_for(self.png))
         await self.delivery(None).handle(event())
         self.assertTrue(self.state.completed("event-1"))
-        self.assertEqual(self.replies()[0][2], {"conversation_id": "conversation", "file_ids": ["file-1"]})
+        self.assertEqual(self.replies()[0][2], {"message_id": "message-1", "file_ids": ["file-1"]})
 
     async def test_recovery_honors_uploads_turned_off_after_the_crash(self):
         self.state.begin("event-1")
@@ -156,7 +194,7 @@ class DeliveryFilesTests(unittest.IsolatedAsyncioTestCase):
         await self.delivery(None).handle(event())
         self.assertTrue(self.state.completed("event-1"))
         self.assertEqual(self.replies()[0][2], {
-            "conversation_id": "conversation", "markdown_content": "⚠️ Couldn't deliver the image attachment."})
+            "message_id": "message-1", "markdown_content": "⚠️ Couldn't deliver the image attachment."})
         self.assertEqual([n for n, _ in self.transport.calls if n == "upload_attachment"], [])
 
     async def test_disabled_uploads_fail_the_file_not_the_turn(self):
@@ -195,7 +233,7 @@ class DeliveryFilesTests(unittest.IsolatedAsyncioTestCase):
         delivery = self.delivery(dispatch)
         await delivery.handle(event())
         self.assertEqual(sorted(self.state.replies("event-1")[0][2]),
-                         ["conversation_id", "idempotency_key", "markdown_content"])
+                         ["idempotency_key", "markdown_content", "message_id"])
 
 
 def _intent_for(path):

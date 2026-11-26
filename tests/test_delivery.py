@@ -71,6 +71,12 @@ class FakeTransport:
                     "principal_type": self.member_types.get(membership_id, "user"),
                 }
             }
+        if name == "get_thread_replies":
+            return {
+                "thread_root_message_id": args["message_id"],
+                "items": [],
+                "page": {"has_more": False, "next_cursor": None},
+            }
         if name in {"send_message", "reply_to_message"}:
             if self.fail_send and "idempotency_key" in args:
                 raise OSError("uncertain network result")
@@ -120,7 +126,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         await self.delivery().handle(event())
         self.assertEqual(self.dispatch_count, 1)
         self.assertEqual(
-            len([call for call in self.transport.calls if call[0] == "send_message"]), 1
+            len([call for call in self.transport.calls if call[0] == "reply_to_message"]), 1
         )
 
     async def test_uncertain_write_retries_identical_content_and_key_without_regeneration(
@@ -133,10 +139,22 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.state = DeliveryState(self.path, "workspace", "agent")
         self.transport.fail_send = False
         await self.delivery().handle(event())
-        sends = [args for name, args in self.transport.calls if name == "send_message"]
+        sends = [args for name, args in self.transport.calls if name == "reply_to_message"]
         self.assertEqual(sends[0], sends[1])
         self.assertEqual(self.dispatch_count, 1)
         self.assertTrue(self.state.completed("event-1"))
+
+    async def test_top_level_message_is_answered_in_its_own_thread(self):
+        # A new channel or DM message gets its reply as a thread under it,
+        # never as a separate message in the conversation.
+        await self.delivery().handle(event())
+        names = {name for name, _ in self.transport.calls}
+        self.assertNotIn("send_message", names)
+        sends = [
+            args for name, args in self.transport.calls if name == "reply_to_message"
+        ]
+        self.assertEqual([args["message_id"] for args in sends], ["message-1"])
+        self.assertNotIn("conversation_id", sends[0])
 
     async def test_thread_reply_answers_its_own_message_not_the_root(self):
         # Ando holds a reply when the thread moved on after the message it
@@ -219,6 +237,206 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             ),
             1,
         )
+        self.assertTrue(self.state.completed("event-1"))
+
+    async def test_legacy_three_part_replay_without_saved_seen_through_advances_past_all_confirmed_parts(
+        self,
+    ):
+        # An unfinished turn persisted before seen_through was stored can have
+        # multiple confirmed parts and a pending final part with no saved
+        # watermark. Replay must advance past every confirmed part.
+        self.state.begin("event-1")
+        self.state.prepare_reply(
+            "event-1",
+            0,
+            "reply_to_message",
+            {"message_id": "message-1", "markdown_content": "Part one"},
+        )
+        self.state.sent("event-1", 0, "reply-1")
+        self.state.prepare_reply(
+            "event-1",
+            1,
+            "reply_to_message",
+            {"message_id": "message-1", "markdown_content": "Part two"},
+        )
+        self.state.sent("event-1", 1, "reply-2")
+        self.state.prepare_reply(
+            "event-1",
+            2,
+            "reply_to_message",
+            {"message_id": "message-1", "markdown_content": "Part three"},
+        )
+        self.assertIsNone(self.state.get("seen_through:event-1"))
+
+        await self.delivery().handle(event(thread="root"))
+
+        sends = [
+            args
+            for name, args in self.transport.calls
+            if name == "reply_to_message"
+        ]
+        self.assertEqual(len(sends), 1)
+        self.assertEqual(sends[0]["markdown_content"], "Part three")
+        self.assertEqual(sends[0]["seen_through_message_id"], "reply-2")
+        self.assertTrue(self.state.completed("event-1"))
+
+    async def test_status_post_after_confirmed_part_preserves_newer_seen_through_on_replay(
+        self,
+    ):
+        async def part_one_status_then_part_two(ref, message, disabled):
+            chat = delivery.chat_id(ref)
+            await delivery.send(chat, "Part one")
+            await delivery.send_status(chat, "Still working...")
+            await delivery.send(chat, "Part two")
+
+        delivery = self.delivery(part_one_status_then_part_two)
+        original = self.transport.call
+
+        async def fail_part_two(name, args):
+            if args.get("markdown_content") == "Part two":
+                self.transport.calls.append((name, copy.deepcopy(args)))
+                raise OSError("connection lost")
+            return await original(name, args)
+
+        self.transport.call = fail_part_two
+        with self.assertRaises(OSError):
+            await delivery.handle(event(thread="root"))
+        self.state.close()
+        self.state = DeliveryState(self.path, "workspace", "agent")
+        self.transport.call = original
+        delivery = self.delivery(part_one_status_then_part_two)
+        await delivery.handle(event(thread="root"))
+        part_two = [
+            args
+            for name, args in self.transport.calls
+            if name == "reply_to_message"
+            and args.get("markdown_content") == "Part two"
+        ]
+        self.assertEqual(len(part_two), 2)
+        self.assertEqual(part_two[0]["seen_through_message_id"], "status-1")
+        self.assertEqual(part_two[1]["seen_through_message_id"], "status-1")
+        self.assertTrue(self.state.completed("event-1"))
+
+    async def test_status_post_before_disconnect_preserves_seen_through_on_replay(self):
+        async def status_then_answer(ref, message, disabled):
+            chat = delivery.chat_id(ref)
+            await delivery.send_status(chat, "Working...")
+            await delivery.send(chat, "Final answer")
+
+        delivery = self.delivery(status_then_answer)
+        original = self.transport.call
+
+        async def fail_final(name, args):
+            if args.get("markdown_content") == "Final answer":
+                self.transport.calls.append((name, copy.deepcopy(args)))
+                raise OSError("connection lost")
+            return await original(name, args)
+
+        self.transport.call = fail_final
+        with self.assertRaises(OSError):
+            await delivery.handle(
+                event(thread="root"), seen_through_message_id="prior-reply"
+            )
+        self.state.close()
+        self.state = DeliveryState(self.path, "workspace", "agent")
+        self.transport.call = original
+        delivery = self.delivery(status_then_answer)
+        await delivery.handle(
+            event(thread="root"), seen_through_message_id="prior-reply"
+        )
+        finals = [
+            args
+            for name, args in self.transport.calls
+            if name == "reply_to_message"
+            and args.get("markdown_content") == "Final answer"
+        ]
+        self.assertEqual(len(finals), 2)
+        self.assertEqual(finals[0]["seen_through_message_id"], "status-1")
+        self.assertEqual(finals[1]["seen_through_message_id"], "status-1")
+        self.assertTrue(self.state.completed("event-1"))
+
+    async def test_status_post_before_attachment_disconnect_preserves_seen_through_on_replay(
+        self,
+    ):
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as handle:
+            handle.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+            image_path = Path(handle.name)
+        self.addCleanup(lambda: image_path.unlink(missing_ok=True))
+
+        async def status_then_file(ref, message, disabled):
+            chat = delivery.chat_id(ref)
+            await delivery.send_status(chat, "Uploading...")
+            await delivery.send_files(chat, [(str(image_path), "chart.png")], "Here it is")
+
+        delivery = self.delivery(status_then_file)
+        original = self.transport.call
+
+        async def fail_upload_once(name, args):
+            if name == "upload_attachment":
+                self.transport.calls.append((name, copy.deepcopy(args)))
+                raise asyncio.CancelledError("gateway restart mid-upload")
+            return await original(name, args)
+
+        self.transport.call = fail_upload_once
+        with self.assertRaises(asyncio.CancelledError):
+            await delivery.handle(
+                event(thread="root"), seen_through_message_id="prior-reply"
+            )
+        self.state.close()
+        self.state = DeliveryState(self.path, "workspace", "agent")
+
+        async def ready_upload(name, args):
+            if name == "upload_attachment":
+                self.transport.calls.append((name, copy.deepcopy(args)))
+                return {"file_id": "file-1", "status": "ready", "upload": None}
+            return await original(name, args)
+
+        self.transport.call = ready_upload
+        delivery = self.delivery(status_then_file)
+        await delivery.handle(
+            event(thread="root"), seen_through_message_id="prior-reply"
+        )
+        replies = [
+            args
+            for name, args in self.transport.calls
+            if name == "reply_to_message" and args.get("file_ids") == ["file-1"]
+        ]
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(replies[0]["seen_through_message_id"], "status-1")
+        self.assertTrue(self.state.completed("event-1"))
+
+    async def test_mark_seen_through_persists_approval_reply_across_reconnect(self):
+        async def approval_then_answer(ref, message, disabled):
+            chat = delivery.chat_id(ref)
+            delivery.mark_seen_through("approval-1")
+            await delivery.send(chat, "Approved and done")
+
+        delivery = self.delivery(approval_then_answer)
+        original = self.transport.call
+
+        async def fail_once(name, args):
+            if args.get("markdown_content") == "Approved and done":
+                self.transport.calls.append((name, copy.deepcopy(args)))
+                raise OSError("connection lost")
+            return await original(name, args)
+
+        self.transport.call = fail_once
+        with self.assertRaises(OSError):
+            await delivery.handle(event(thread="root"))
+        self.state.close()
+        self.state = DeliveryState(self.path, "workspace", "agent")
+        self.transport.call = original
+        delivery = self.delivery(approval_then_answer)
+        await delivery.handle(event(thread="root"))
+        finals = [
+            args
+            for name, args in self.transport.calls
+            if name == "reply_to_message"
+            and args.get("markdown_content") == "Approved and done"
+        ]
+        self.assertEqual(len(finals), 2)
+        self.assertEqual(finals[0]["seen_through_message_id"], "approval-1")
+        self.assertEqual(finals[1]["seen_through_message_id"], "approval-1")
         self.assertTrue(self.state.completed("event-1"))
 
     async def test_a_refused_prepared_reply_is_retired_not_replayed_forever(self):
@@ -384,7 +602,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         replies = [
             args
             for name, args in self.transport.calls
-            if name == "send_message" and "idempotency_key" in args
+            if name == "reply_to_message" and "idempotency_key" in args
         ]
         self.assertEqual(len(replies), 2)
         self.assertEqual(replies[0], replies[1])
@@ -470,7 +688,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             "tools": [
                 {
                     "id": "ando:send",
-                    "name": "send_message",
+                    "name": "reply_to_message",
                     "description": "Reply in Ando",
                     "enabled": False,
                 }
@@ -568,7 +786,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         await self.delivery().handle(event())
         await self.delivery().handle(event())
         self.assertEqual(self.dispatch_count, 1)
-        sends = [args for name, args in self.transport.calls if name == "send_message"]
+        sends = [args for name, args in self.transport.calls if name == "reply_to_message"]
         self.assertEqual(len(sends), 1)
         self.assertIn("Send it again", sends[0]["markdown_content"])
         self.assertIn("idempotency_key", sends[0])
@@ -596,7 +814,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reported[0]["kind"], "crashed")
         self.assertEqual(reported[0]["conversation_id"], "conversation")
         self.assertEqual(
-            [name for name, _ in self.transport.calls if name == "send_message"], []
+            [name for name, _ in self.transport.calls if name == "reply_to_message"], []
         )
         self.assertTrue(self.state.completed("event-1"))
 
@@ -622,7 +840,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         await self.delivery().handle(event())
         self.assertEqual(len(attempts), 2)
         self.assertEqual(
-            [name for name, _ in self.transport.calls if name == "send_message"], []
+            [name for name, _ in self.transport.calls if name == "reply_to_message"], []
         )
         self.assertTrue(self.state.completed("event-1"))
 
@@ -631,7 +849,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.state.retry_after_review("event-1")
         await self.delivery().handle(event())
         self.assertEqual(self.dispatch_count, 2)
-        sends = [args for name, args in self.transport.calls if name == "send_message"]
+        sends = [args for name, args in self.transport.calls if name == "reply_to_message"]
         self.assertEqual([args["markdown_content"] for args in sends], ["Hello back"])
 
     async def test_a_turn_already_running_is_not_answered_twice(self):
@@ -650,7 +868,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         await delivery.handle(event())
         finish.set()
         await first
-        sends = [args for name, args in self.transport.calls if name == "send_message"]
+        sends = [args for name, args in self.transport.calls if name == "reply_to_message"]
         self.assertEqual([args["markdown_content"] for args in sends], ["Hello back"])
 
     async def test_recovery_cannot_clear_frozen_or_completed_reply(self):
@@ -784,6 +1002,18 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 verify_workspace_info(
                     {**info, "installed_by": installer}, "workspace", "installer"
                 )
+
+    def test_retry_after_review_rejects_pending_uploads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = DeliveryState(Path(tmp) / "state.sqlite3", "workspace", "agent")
+            try:
+                state.begin("event-upload")
+                state.prepare_upload("event-upload", 0, '{"files": ["a.png"]}')
+                with self.assertRaisesRegex(ValueError, "without a prepared reply"):
+                    state.retry_after_review("event-upload")
+                self.assertTrue(state.started("event-upload"))
+            finally:
+                state.close()
 
 
 if __name__ == "__main__":

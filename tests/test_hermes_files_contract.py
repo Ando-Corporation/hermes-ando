@@ -75,7 +75,7 @@ class HermesFilesContractTests(unittest.IsolatedAsyncioTestCase):
         return received[0]
 
     def replies(self):
-        return [{k: v for k, v in args.items() if k not in {"idempotency_key", "conversation_id"}}
+        return [{k: v for k, v in args.items() if k not in {"idempotency_key", "message_id"}}
                 for _, _, args, message_id in self.state.replies("event-1") if message_id]
 
     async def test_final_text_then_document_are_two_confirmed_replies(self):

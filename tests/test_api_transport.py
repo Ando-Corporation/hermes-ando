@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -150,7 +151,10 @@ class ReplayRecoveryTests(unittest.IsolatedAsyncioTestCase):
                          lambda: order.append("wake"))
         self.assertEqual(calls, ["old", None])
         self.assertEqual(order, ["connected", "wake"])
-        state.set.assert_called_once_with("cursor", "fresh")
+        self.assertEqual(
+            [call.args for call in state.set.call_args_list],
+            [("cursor", None), ("cursor", "fresh")],
+        )
 
     async def test_no_inbox_or_no_invitation_does_not_skip_expired_replay(self):
         from plugin.transport import ReplayExpired, listen
@@ -195,7 +199,9 @@ class ReplayRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIsInstance(result.exception, ReplayExpired)
 
     async def test_wake_policy_change_rejection_is_classified_only_for_a_resume(self):
-        from plugin.transport import AndoTransport, ReplayExpired, ReplayPolicyChanged
+        from plugin.transport import (
+            AndoTransport, RealtimeRejected, ReplayExpired, ReplayPolicyChanged,
+        )
         from plugin.protocol import SetupRequired
         from unittest.mock import AsyncMock, MagicMock
         transport = AndoTransport(None, VALUE["agent_membership_id"], connection=VALUE)
@@ -209,10 +215,11 @@ class ReplayRecoveryTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ReplayPolicyChanged) as result:
                 await transport.ticket("old")
             self.assertNotIsInstance(result.exception, ReplayExpired)
-            # Without a cursor the same code is not a replay problem; keep the stop.
-            with self.assertRaises(SetupRequired) as result:
+            # Without a cursor the same code is not a replay problem, and not a
+            # credential failure either: the receiver retries it with backoff.
+            with self.assertRaises(RealtimeRejected) as result:
                 await transport.ticket(None)
-            self.assertNotIsInstance(result.exception, ReplayPolicyChanged)
+            self.assertNotIsInstance(result.exception, SetupRequired)
 
     async def test_wake_policy_change_drops_the_cursor_and_reconnects_once_from_now(self):
         from plugin.transport import ReplayPolicyChanged, listen
@@ -316,6 +323,165 @@ class FakeSocket:
         self.sent.append(json.loads(raw)["envelope_id"])
 
 
+# What POST /v1/realtime/connections answers, with status 400, for a cursor it
+# will not resume from (apps/convex/src/realtime/openRealtimeConnectionPrepare.ts).
+SERVER_RESUME_REJECTIONS = [
+    ("wake_policy_changed", "Agent realtime wake policy changed; open a new connection without resume_from."),
+    ("invalid_request", "Realtime resume cursor is invalid. Reconnect without resume_from to start from current live events."),
+    ("invalid_request", "resume_from.cursor must have a valid Ando signature; open a new connection without resume_from."),
+    ("invalid_request", "resume_from.cursor must have at least 1 second of remaining validity; open a new connection without resume_from"),
+    ("cursor_too_old", "resume_from.cursor is outside the retained replay window"),
+    ("cursor_not_found", "resume_from.cursor was not found in the retained replay window"),
+    ("unauthorized_cursor", "resume_from.cursor is not authorized for the authenticated agent credential"),
+    ("subscription_mismatch", "resume_from.cursor does not match the requested realtime subscription"),
+    ("unsupported_event", "resume_from.cursor references an event outside the requested subscription"),
+]
+
+
+class ScriptedHttp:
+    """Answers each realtime open from a script and records what was sent."""
+
+    def __init__(self, answers):
+        from unittest.mock import MagicMock
+
+        self.answers = list(answers)
+        self.bodies = []
+        self._response = MagicMock
+
+    async def post(self, endpoint, json=None, headers=None):
+        self.bodies.append(json)
+        status, body = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        response = self._response(status_code=status)
+        response.json.return_value = body
+        return response
+
+
+def ticket_body():
+    return {
+        "url": "wss://realtime.ando.so/v1/realtime?ticket=t",
+        "resume_cursor": "fresh",
+        "connection_id": "rtconn_test",
+    }
+
+
+class ReconnectAfterRejectionTests(unittest.IsolatedAsyncioTestCase):
+    """An invited agent must come back after any 400 on reconnect (Bravo, 2026-11-26)."""
+
+    async def receive(self, http, sockets, *, saved_cursor="rtcur_v2_saved", until):
+        """Run the real receive loop until `until()`; return (cursors saved, sweeps)."""
+        from contextlib import asynccontextmanager
+        from unittest.mock import MagicMock
+        from plugin.transport import AndoTransport, receive_inbox
+
+        transport = AndoTransport(None, VALUE["agent_membership_id"], connection=VALUE)
+        transport.http = http
+        saved = {"cursor": saved_cursor}
+        state = MagicMock()
+        state.get.side_effect = saved.get
+        state.set.side_effect = saved.__setitem__
+        sweeps = []
+        inbox = MagicMock(approvals_task=None)
+        inbox.wake.side_effect = lambda: sweeps.append("sweep")
+        inbox.on_event = None
+        stop = asyncio.Event()
+
+        async def run():
+            await stop.wait()
+
+        inbox.run = run
+        opened = []
+
+        @asynccontextmanager
+        async def connect(*args, **kwargs):
+            socket = sockets[min(len(opened), len(sockets) - 1)]
+            opened.append(socket)
+            yield socket
+
+        with patch("plugin.transport.websocket_connect", connect), patch(
+            "plugin.transport.verify_ticket"
+        ), patch("plugin.transport.asyncio.wait", wait_without_sleeping):
+            receiver = asyncio.create_task(
+                receive_inbox(transport, state, inbox, lambda: None)
+            )
+            for _ in range(2000):
+                if until(opened, sweeps) or receiver.done():
+                    break
+                await asyncio.sleep(0)
+            failure = receiver.exception() if receiver.done() else None
+            receiver.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await receiver
+        return saved, sweeps, opened, failure
+
+    async def test_forced_drop_then_any_resume_400_reconnects_and_sweeps_the_inbox(self):
+        for code, message in SERVER_RESUME_REJECTIONS:
+            with self.subTest(code=code, message=message):
+                sent = []
+                # Socket 1 is closed by the server, as on a wake policy change.
+                dropped = FakeSocket(
+                    [{"type": "disconnect", "reason": "temporary_unavailable",
+                      "retry_after_seconds": 2, "resume_cursor": "rtcur_v2_dead"}],
+                    sent,
+                )
+                http = ScriptedHttp([
+                    (200, ticket_body()),
+                    (400, {"error": {"code": code, "message": message}}),
+                    (200, ticket_body()),
+                ])
+                saved, sweeps, opened, failure = await self.receive(
+                    http, [dropped, FakeSocket([], sent)],
+                    until=lambda opened, sweeps: len(opened) == 2 and len(sweeps) == 2,
+                )
+                self.assertIsNone(failure)
+                # Reconnect sent the dead cursor, got the 400, then opened without one.
+                self.assertEqual(
+                    [body.get("resume_from") for body in http.bodies],
+                    [{"cursor": "rtcur_v2_saved"}, {"cursor": "rtcur_v2_dead"}, None],
+                )
+                self.assertEqual(len(opened), 2)
+                # The new socket swept the inbox, and the dead cursor is gone.
+                self.assertEqual(sweeps, ["sweep", "sweep"])
+                self.assertEqual(saved["cursor"], "fresh")
+
+    async def test_a_400_without_a_cursor_is_retried_with_backoff_until_it_clears(self):
+        refused = (400, {"error": {"code": "invalid_request", "message": "try later"}})
+        http = ScriptedHttp([refused, refused, refused, (200, ticket_body())])
+        saved, sweeps, opened, failure = await self.receive(
+            http, [FakeSocket([], [])], saved_cursor=None,
+            until=lambda opened, sweeps: len(opened) == 1 and len(sweeps) == 1,
+        )
+        self.assertIsNone(failure)
+        self.assertEqual(len(http.bodies), 4)
+        self.assertEqual(sweeps, ["sweep"])
+        self.assertEqual(WAITS[-3:], [1, 2, 4])
+
+    async def test_a_revoked_credential_still_stops_the_receiver(self):
+        from plugin.protocol import SetupRequired
+        from plugin.transport import ReplayRejected
+
+        for status in (401, 403, 404):
+            http = ScriptedHttp([(status, {"error": {"code": "unauthorized"}})])
+            saved, sweeps, opened, failure = await self.receive(
+                http, [FakeSocket([], [])], until=lambda opened, sweeps: False,
+            )
+            self.assertIsInstance(failure, SetupRequired)
+            self.assertNotIsInstance(failure, ReplayRejected)
+            self.assertEqual(len(http.bodies), 1)
+            self.assertEqual(saved["cursor"], "rtcur_v2_saved")
+
+
+WAITS = []
+_real_wait = asyncio.wait
+
+
+async def wait_without_sleeping(tasks, timeout=None, return_when=asyncio.ALL_COMPLETED):
+    """receive_inbox's backoff wait, recorded and collapsed to one loop turn."""
+    if timeout is None:
+        return await _real_wait(tasks, return_when=return_when)
+    WAITS.append(timeout)
+    return await _real_wait(tasks, timeout=0, return_when=return_when)
+
+
 class InboxReconnectTests(unittest.IsolatedAsyncioTestCase):
     """A long Hermes turn must survive the socket dropping under it."""
 
@@ -395,3 +561,92 @@ class InboxReconnectTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(
                     receive_inbox(transport, MagicMock(), inbox, lambda: None), 5
                 )
+
+    async def test_receive_socket_preserves_setup_required_when_error_send_fails(self):
+        from unittest.mock import MagicMock
+        from plugin.protocol import SetupRequired
+        from plugin.transport import receive_socket
+
+        class FailingSendSocket:
+            def __init__(self, frames):
+                self._frames = iter(frames)
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                try:
+                    return next(self._frames)
+                except StopIteration:
+                    raise StopAsyncIteration
+
+            async def send(self, payload):
+                raise ConnectionError("socket already closed")
+
+        frame = json.dumps(
+            {
+                "type": "event",
+                "envelope_id": "env-1",
+                "payload": {"id": "evt-1", "type": "message.created"},
+            }
+        )
+
+        async def fail_permanently(_frame):
+            raise SetupRequired("permanent failure")
+
+        with self.assertRaisesRegex(SetupRequired, "permanent failure"):
+            await receive_socket(FailingSendSocket([frame]), MagicMock(), fail_permanently)
+
+    async def test_disconnect_with_null_retry_after_seconds_returns_zero(self):
+        from unittest.mock import AsyncMock, MagicMock
+        from plugin.transport import receive_socket
+
+        frame = {
+            "type": "disconnect",
+            "reason": "server_restart",
+            "retry_after_seconds": None,
+        }
+        delay = await receive_socket(FakeSocket([frame], []), MagicMock(), AsyncMock())
+        self.assertEqual(delay, 0.0)
+
+    async def test_receive_inbox_checks_worker_done_after_backoff_without_new_ticket(
+        self,
+    ):
+        from contextlib import asynccontextmanager
+        from unittest.mock import AsyncMock, MagicMock
+        from plugin.inbox import InboxRecovery
+        from plugin.protocol import SetupRequired
+        from plugin.transport import receive_inbox
+
+        @asynccontextmanager
+        async def connect(*args, **kwargs):
+            yield FakeSocket(
+                [
+                    {
+                        "type": "disconnect",
+                        "reason": "server_restart",
+                        "retry_after_seconds": 0.05,
+                    }
+                ],
+                [],
+            )
+
+        transport = MagicMock(connection={"receiver_id": "receiver"})
+        transport.ticket = AsyncMock(
+            return_value={"url": "wss://x", "resume_cursor": "floor"}
+        )
+        inbox = InboxRecovery(
+            transport, MagicMock(workspace_id="workspace", membership_id="agent")
+        )
+
+        async def fail_during_backoff():
+            await asyncio.sleep(0.01)
+            raise SetupRequired("worker failed during backoff")
+
+        inbox.sweep = fail_during_backoff
+        with patch("plugin.transport.websocket_connect", connect):
+            with self.assertRaisesRegex(SetupRequired, "worker failed during backoff"):
+                await asyncio.wait_for(
+                    receive_inbox(transport, MagicMock(), inbox, lambda: None), 5
+                )
+        self.assertEqual(transport.ticket.await_count, 1)

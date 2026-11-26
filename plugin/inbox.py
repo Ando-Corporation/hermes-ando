@@ -267,6 +267,13 @@ class InboxRecovery:
         # One reply answers one prompt. Disarm first: once answered, Hermes can
         # post its next prompt, which arms again, before answer() returns.
         self.armed = None
+        active = self.delivery.active
+        if (
+            active is not None
+            and active["thread_id"]
+            and message.get("thread_root_id") == active["thread_id"]
+        ):
+            self.delivery.mark_seen_through(item["message_id"])
         await answer()
         self.delivery.state.complete(key)
         await self.acknowledge(item, "handled", revision)
@@ -439,6 +446,53 @@ class InboxRecovery:
             raise SetupRequired("Ando could not recover the original thread root")
         return [root]
 
+    async def rewake_thread_context(self, item):
+        """Latest thread context and seen_through watermark for a threaded rewake."""
+        root_id = item.get("thread_root_message_id")
+        if not root_id:
+            return None, None
+        try:
+            result = await self.transport.call(
+                "get_thread_replies",
+                {"message_id": root_id, "latest": True, "limit": 20},
+            )
+        except _TOOL_REFUSALS:
+            return await self.thread_root(item) or None, None
+        data = result.get("data") if isinstance(result.get("data"), dict) else result
+        raw_items = data.get("items") if isinstance(data, dict) else None
+        replies = [
+            entry
+            for entry in (raw_items if isinstance(raw_items, list) else [])
+            if isinstance(entry, dict)
+            and isinstance(entry.get("id"), str)
+            and entry["id"]
+            and (
+                not entry.get("conversation_id")
+                or entry.get("conversation_id") == item["conversation_id"]
+            )
+        ]
+        seen_through = None
+        if replies and replies[-1]["id"] != item["message_id"]:
+            seen_through = replies[-1]["id"]
+        history = []
+        root = result.get("thread_root") if isinstance(result, dict) else None
+        if (
+            isinstance(root, dict)
+            and root.get("id") == root_id
+            and (
+                not root.get("conversation_id")
+                or root.get("conversation_id") == item["conversation_id"]
+            )
+        ):
+            if root_id != item["message_id"]:
+                history.append(root)
+        elif root_id != item["message_id"]:
+            history.extend(await self.thread_root(item))
+        history.extend(
+            reply for reply in replies if reply["id"] != item["message_id"]
+        )
+        return history or None, seen_through
+
     async def handle_call_summary(self, item):
         """Answer the asking message again once its Jam summary is ready."""
         await self.handle_rewake(item, "call-summary", call_summary_preface(item))
@@ -532,11 +586,13 @@ class InboxRecovery:
                 },
             }
         }
+        history, seen_through = await self.rewake_thread_context(item)
         await self.delivery.handle(
             frame,
-            history=await self.thread_root(item) or None,
+            history=history,
             event_key=f"{kind}:{item['event_id']}",
             preface=preface,
+            seen_through_message_id=seen_through,
             **({"check_back": True} if check_back else {}),
         )
         await self.acknowledge(item, "handled", revision)
@@ -589,7 +645,7 @@ class InboxRecovery:
         if {"get_message", "list_conversations"} & disabled:
             raise SetupRequired("Ando message reading is disabled in Settings > Members")
         recovery = item.get("recovery")
-        if not recovery:
+        if not current_item.get("recovery") or not recovery:
             # Revoked/inaccessible activity has no recoverable context.
             # Retire that row without trying to read its unavailable source.
             logger.info(
@@ -654,6 +710,8 @@ class InboxRecovery:
             if item["message_id"] == current_item["message_id"]:
                 await self.acknowledge(current_item, "handled", revision)
                 logger.info("Ando inbox item %s handled", current_item["event_id"])
+            else:
+                self.wanted.set()
             return
         frame = {
             "payload": {
@@ -681,5 +739,7 @@ class InboxRecovery:
         if item["message_id"] == current_item["message_id"]:
             await self.acknowledge(current_item, "handled", revision)
             logger.info("Ando inbox item %s handled", current_item["event_id"])
-        # New source activity must be processed in its own turn. Retain the
-        # durable claim; the next sweep sees it with a fresh revision.
+        else:
+            # New source activity must be processed in its own turn. Retain the
+            # durable claim; the next sweep sees it with a fresh revision.
+            self.wanted.set()

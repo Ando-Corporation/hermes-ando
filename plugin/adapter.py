@@ -129,26 +129,28 @@ class AndoAdapter(BasePlatformAdapter):
                 retryable=False,
             )
             return False
-        path = (
-            Path(get_hermes_home()) / "ando" / f"{self.extra['membership_id']}.sqlite3"
-        )
-        self._state = DeliveryState(
-            path, self.extra["workspace_id"], self.extra["membership_id"]
-        )
-        if (
-            self._state.get("cursor") is None
-            and self.extra.get("credential_mode") != "invitation"
-        ):
-            logger.warning(
-                "First Ando receiver start listens from now. Send a fresh DM after it connects; "
-                "requests sent before startup must be resent."
-            )
-        self._ready = asyncio.get_running_loop().create_future()
-        self._receiver = asyncio.create_task(self._run())
         try:
+            path = (
+                Path(get_hermes_home()) / "ando" / f"{self.extra['membership_id']}.sqlite3"
+            )
+            self._state = DeliveryState(
+                path, self.extra["workspace_id"], self.extra["membership_id"]
+            )
+            if (
+                self._state.get("cursor") is None
+                and self.extra.get("credential_mode") != "invitation"
+            ):
+                logger.warning(
+                    "First Ando receiver start listens from now. Send a fresh DM after it connects; "
+                    "requests sent before startup must be resent."
+                )
+            self._ready = asyncio.get_running_loop().create_future()
+            self._receiver = asyncio.create_task(self._run())
             await asyncio.wait_for(asyncio.shield(self._ready), 60)
             return True
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, ValueError):
+                self._set_fatal_error("setup_required", str(exc), retryable=False)
             await self.disconnect()
             return False
 
@@ -608,18 +610,26 @@ async def _cache_media(data, filename, content_type):
 
 async def _local_image(url):
     """A local path for a Hermes image reference: file:// as is, http(s) downloaded."""
-    if url.startswith("file://"):
-        from urllib.request import url2pathname
-
-        return url2pathname(url[7:])
     try:
+        from urllib.parse import urlsplit
+
+        if not isinstance(url, str):
+            raise ValueError("image URL must be a string")
+        parts = urlsplit(url)
+        if parts.scheme.lower() == "file":
+            if parts.netloc and parts.netloc.lower() != "localhost":
+                logger.warning("Hermes image uses a non-local file:// host")
+                return None
+            from urllib.request import url2pathname
+
+            return url2pathname(parts.path)
         from gateway.platforms.base import cache_image_from_url
 
-        ext = Path(url.split("?")[0]).suffix.lower()
+        ext = Path(parts.path).suffix.lower()
         return await cache_image_from_url(
             url, ext if ext in {".png", ".jpg", ".jpeg", ".gif", ".webp"} else ".jpg"
         )
-    except Exception as exc:  # noqa: BLE001 - SSRF refusal, HTTP error or not an image
+    except Exception as exc:  # noqa: BLE001 - malformed URL, SSRF refusal, HTTP error or not an image
         logger.warning("Hermes image could not be downloaded for Ando (%s)", type(exc).__name__)
         return None
 

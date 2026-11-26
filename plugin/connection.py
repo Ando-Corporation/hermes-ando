@@ -41,11 +41,20 @@ def private_write(path, value):
 
 def read_connection(path):
     path = Path(path)
-    if path.is_symlink() or path.stat().st_mode & 0o077:
+    try:
+        if path.is_symlink() or path.stat().st_mode & 0o077:
+            raise SetupRequired(
+                "Ando credentials must be a private regular file (mode 600)"
+            )
+        value = json.loads(path.read_text())
+    except FileNotFoundError:
         raise SetupRequired(
-            "Ando credentials must be a private regular file (mode 600)"
-        )
-    value = json.loads(path.read_text())
+            "Ando credentials are missing; run `hermes ando connect` to configure this profile"
+        ) from None
+    except json.JSONDecodeError:
+        raise SetupRequired(
+            "Ando credentials file is corrupted; run `hermes ando connect` to restore it"
+        ) from None
     validate_connection(value)
     return value
 
