@@ -2,13 +2,17 @@
 
 The Ando monorepo owns plugin source. Export its reviewed commit with
 `packages/hermes-ando/export.py` and the existing approved MIT license, then
-commit only that export to a new public release branch. Never copy private
+commit only that export to a new public release branch created from `main`,
+preserving the reviewed CI files. Never copy private
 repository history or a Hermes profile into this repository.
 
-Run **Validate and publish plugin release** on `main` with the full public
-commit SHA. Leave `publish` false for a dry run. Set it true to publish a beta
-GitHub release after all validation passes. The tag points to that exact public
-commit, not the workflow commit or the private source SHA.
+Push the reviewed export to `release/v<version>` to run **Validate and publish
+plugin release**. The branch must match the manifest version. CI publishes a
+beta GitHub release only after all validation passes; the tag points to the
+exact public event commit, not a mutable branch or the private source SHA.
+Manual runs on that release branch default to validation only; set `publish`
+true to retry publication. Candidate code never runs in the default branch's
+cache scope. No arbitrary commit input is accepted.
 
 The workflow verifies manifest provenance and hashes, builds a reproducible
 allowlist-only archive, and tests the pinned Hermes v0.21.7/v0.22.2 source on

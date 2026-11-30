@@ -1,16 +1,14 @@
 name: Validate and publish plugin release
 
 on:
+  push:
+    branches: ['release/v*']
   pull_request:
     paths: [".github/workflows/release.yml", "ci/**"]
   workflow_dispatch:
     inputs:
-      commit:
-        description: Full public repository commit SHA to release
-        required: true
-        type: string
       publish:
-        description: Publish a beta release after validation (main only)
+        description: Publish after validation (matching release branch only)
         type: boolean
         default: false
 
@@ -18,7 +16,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: hermes-release-${{ inputs.commit || github.ref }}
+  group: hermes-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -36,9 +34,9 @@ jobs:
           path: automation
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # PRs exercise publication tooling against a fixed, public fixture.
-          # Publication always requires the operator's full immutable SHA.
-          ref: ${{ inputs.commit || '64dea83c1b3e9239d8aae9dce06aa2e9319a64fe' }}
+          # PRs use a fixed fixture. Releases test their own event commit, so
+          # candidate code cannot run in the default branch's cache scope.
+          ref: ${{ github.event_name == 'pull_request' && '64dea83c1b3e9239d8aae9dce06aa2e9319a64fe' || github.sha }}
           persist-credentials: false
           path: candidate
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -50,11 +48,15 @@ jobs:
       - name: Verify provenance and package the exact public commit
         id: package
         env:
-          PUBLIC_COMMIT: ${{ inputs.commit || '64dea83c1b3e9239d8aae9dce06aa2e9319a64fe' }}
+          PUBLIC_COMMIT: ${{ github.event_name == 'pull_request' && '64dea83c1b3e9239d8aae9dce06aa2e9319a64fe' || github.sha }}
         run: |
           python automation/ci/release.py candidate "$PUBLIC_COMMIT" --output "$RUNNER_TEMP/release" > "$RUNNER_TEMP/metadata.json"
           version=$(jq -r .version "$RUNNER_TEMP/metadata.json")
           source=$(jq -r .ando_commit "$RUNNER_TEMP/metadata.json")
+          if [ "$GITHUB_EVENT_NAME" != pull_request ] && [ "$GITHUB_REF" != "refs/heads/release/v$version" ]; then
+            echo 'Release runs must use the release branch matching the manifest version.' >&2
+            exit 1
+          fi
           printf 'version=%s\ncommit=%s\nsource=%s\n' "$version" "$PUBLIC_COMMIT" "$source" >> "$GITHUB_OUTPUT"
           cat > "$RUNNER_TEMP/release/release-notes.md" <<EOF
           Public beta exported from Ando source $source.
@@ -85,9 +87,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-latest]
-        hermes:
-          - {version: v0.21.7, sha: 71d34bad1045610252eda02ee79549436896e784}
-          - {version: v0.22.2, sha: d923a5eb487a17c0a68801bba9ef0f56c81040a8}
+        hermes: [v0.21.7, v0.22.2]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -97,13 +97,21 @@ jobs:
           path: automation
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.package.outputs.commit }}
+          ref: ${{ github.event_name == 'pull_request' && '64dea83c1b3e9239d8aae9dce06aa2e9319a64fe' || github.sha }}
           persist-credentials: false
           path: candidate
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: matrix.hermes == 'v0.21.7'
         with:
           repository: NousResearch/hermes-agent
-          ref: ${{ matrix.hermes.sha }}
+          ref: 71d34bad1045610252eda02ee79549436896e784
+          persist-credentials: false
+          path: hermes
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: matrix.hermes == 'v0.22.2'
+        with:
+          repository: NousResearch/hermes-agent
+          ref: d923a5eb487a17c0a68801bba9ef0f56c81040a8
           persist-credentials: false
           path: hermes
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -131,7 +139,7 @@ jobs:
 
   publish:
     needs: [package, compatibility]
-    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)) && startsWith(github.ref, 'refs/heads/release/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
