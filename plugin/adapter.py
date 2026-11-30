@@ -16,9 +16,11 @@ from .delivery import MessageDelivery
 from .files import AttachmentFailed, MAX_FILES, missing_note
 from .media import failure_text, message_type
 from .protocol import (
+    DeliveryBusy,
     SetupRequired,
     approval_command,
     lock_acquired,
+    parse_send_target,
     release_scoped_lock,
     verify_identity,
     verify_workspace_info,
@@ -31,6 +33,9 @@ logger = logging.getLogger(__name__)
 # Set while Hermes answers an approval reply, so its confirmation is posted as
 # a status line rather than becoming part of the blocked turn's reply.
 _answering_approval = contextvars.ContextVar("ando_answering_approval", default=False)
+# Hermes's background turn inherits this context. Cron and CLI sends do not,
+# including media calls whose metadata carries no scheduled-job marker.
+_reply_owner = contextvars.ContextVar("ando_reply_owner", default=None)
 
 
 def local_allowed_users(extra):
@@ -372,11 +377,13 @@ class AndoAdapter(BasePlatformAdapter):
             ),
         )
         self._completion = asyncio.get_running_loop().create_future()
+        owner_token = _reply_owner.set((self, ref["event_id"]))
         try:
             await self.handle_message(event)
             # handle_message only admits background work; its lifecycle hook owns completion.
             await self._completion
         finally:
+            _reply_owner.reset(owner_token)
             self._completion = None
 
     async def _cache_attachments(self, message):
@@ -430,14 +437,33 @@ class AndoAdapter(BasePlatformAdapter):
                 # Hermes marks heartbeats and other mid-turn notes as interim.
                 message_id = await self._delivery.send_status(chat_id, content)
             else:
-                message_id = await self._delivery.send(chat_id, content)
+                thread_id = (
+                    reply_to if reply_to is not None else (metadata or {}).get("thread_id")
+                )
+                # Only the task answering this event may append to its outbox.
+                # Independent posts use their destination or return busy; they
+                # never wait behind a model turn while Hermes's send timer runs.
+                send = (
+                    self._delivery.post_proactive
+                    if (metadata or {}).get("job_id") or not self._owns_reply()
+                    else self._delivery.send
+                )
+                message_id = await send(
+                    chat_id, content, thread_id=thread_id
+                )
             return SendResult(success=True, message_id=message_id)
+        except DeliveryBusy as exc:
+            return SendResult(success=False, error=str(exc), retryable=False)
         except Exception as exc:
             return SendResult(
                 success=False,
                 error=f"Ando send failed ({type(exc).__name__})",
                 retryable=False,
             )
+
+    def _owns_reply(self):
+        active = self._delivery.active if self._delivery else None
+        return active is not None and _reply_owner.get() == (self, active["event_id"])
 
     async def send_or_update_status(self, chat_id, status_key, content, *, metadata=None):
         try:
@@ -489,6 +515,8 @@ class AndoAdapter(BasePlatformAdapter):
         try:
             if self._delivery is None:
                 raise RuntimeError("Ando receiver is not connected")
+            if not self._owns_reply():
+                raise SetupRequired("Ando attachments require their owning incoming turn")
             message_id = await self._delivery.send_files(chat_id, paths, caption)
             return SendResult(success=True, message_id=message_id)
         except Exception as exc:
@@ -634,20 +662,95 @@ async def _local_image(url):
         return None
 
 
+async def standalone_send(
+    pconfig,
+    chat_id,
+    message,
+    *,
+    thread_id=None,
+    media_files=None,
+    force_document=False,
+):
+    """Out-of-process Ando send for `hermes send` and decoupled cron delivery.
+
+    Connects with this profile's saved Ando credentials, verifies workspace and
+    agent identity, enforces tool preferences and allowed_conversations, and
+    posts via send_message, including its thread target when given.
+    """
+    del force_document  # This sender accepts text only.
+    from .transport import ToolError
+
+    if not validate_config(pconfig):
+        return {"error": "Ando is not configured; run `hermes ando connect`."}
+    if media_files:
+        return {
+            "error": "Ando standalone send supports text only; no message or files were sent."
+        }
+    extra = getattr(pconfig, "extra", None) or {}
+    try:
+        connection = None
+        if extra.get("credential_mode") == "invitation":
+            from hermes_constants import get_hermes_home
+            from .connection import read_connection
+
+            connection = read_connection(
+                Path(get_hermes_home()) / "ando" / "connection.json"
+            )
+        transport = AndoTransport(
+            extra.get("mcp_server"),
+            extra["membership_id"],
+            connection=connection,
+        )
+        async with transport.connected():
+            verify_identity(
+                await transport.call("get_current_identity", {}),
+                extra["workspace_id"],
+                extra["membership_id"],
+            )
+            verify_workspace_info(
+                await transport.call("get_workspace_info", {}),
+                extra["workspace_id"],
+                installer_id=extra.get("installer_id"),
+            )
+            delivery = MessageDelivery(
+                transport,
+                None,
+                extra["workspace_id"],
+                extra["membership_id"],
+                None,
+                None,
+                allowed_conversations=extra.get("allowed_conversations"),
+                credential_mode=extra.get("credential_mode"),
+            )
+            message_id = await delivery.post_proactive(
+                chat_id, message, thread_id=thread_id
+            )
+        return {"success": True, "message_id": message_id}
+    except (SetupRequired, ValueError, ToolError) as exc:
+        return {"error": f"Ando standalone send failed ({type(exc).__name__}): {exc}"}
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"Ando standalone send failed ({type(exc).__name__})"}
+
+
 def register(ctx):
     import inspect
 
     from gateway.platform_registry import PlatformEntry
 
-    quiet = {}
-    if "display_tier" in inspect.signature(PlatformEntry).parameters:
+    entry_params = inspect.signature(PlatformEntry).parameters
+    optional_fields = {}
+    if "display_tier" in entry_params:
         # Low: no tool progress, commentary or heartbeats. Hermes sends tool
         # progress unmarked, so it would land in the reply outbox as the reply.
-        quiet["display_tier"] = "low"
+        optional_fields["display_tier"] = "low"
     else:
         logger.warning(
             "This Hermes predates display tiers (v0.21.6); update Hermes so Ando receives only final replies"
         )
+    if "standalone_sender_fn" in entry_params:
+        optional_fields["standalone_sender_fn"] = standalone_send
+    if "parse_target_ref_fn" in entry_params:
+        optional_fields["parse_target_ref_fn"] = parse_send_target
     ctx.register_platform(
         name="ando",
         label="Ando",
@@ -659,5 +762,5 @@ def register(ctx):
         allow_all_env="ANDO_ALLOW_ALL_USERS",
         max_message_length=0,
         platform_hint="Ando delivers authorized messages; the platform posts your final reply automatically, or ends silently on NO_REPLY.",
-        **quiet,
+        **optional_fields,
     )

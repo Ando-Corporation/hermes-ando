@@ -305,7 +305,7 @@ async def receiving_test(args, config, connection, *, socket_connect=None):
             while True:
                 result = await transport.call("get_agent_inbox", args_)
                 for item in result["items"]:
-                    if item.get("type") in {"mention", "direct_message", "reply"}:
+                    if item.get("type") in {"mention", "direct_message", "reply", "notice"}:
                         waiting += 1
                         tool = (item.get("recovery") or {}).get("tool")
                         unsupported += bool(tool and tool not in SUPPORTED_RECOVERY_TOOLS)

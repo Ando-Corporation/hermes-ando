@@ -18,8 +18,11 @@ from plugin.state import DeliveryState
 from plugin.transport import ToolError, receive_socket
 from server_fixtures import conversation_directory
 
+CHANNEL_ONE = "00000000-0000-4000-8000-0000000000a1"
+CHANNEL_TWO = "00000000-0000-4000-8000-0000000000a2"
 
-def event(event_id="event-1", message_id="message-1", thread=None):
+
+def event(event_id="event-1", message_id="message-1", thread=None, conversation_id="conversation"):
     return {
         "type": "event",
         "envelope_id": f"envelope-{event_id}",
@@ -31,7 +34,7 @@ def event(event_id="event-1", message_id="message-1", thread=None):
             "data": {
                 "object": {
                     "id": message_id,
-                    "conversation_id": "conversation",
+                    "conversation_id": conversation_id,
                     "authorWorkspaceMembershipId": "human",
                 }
             },
@@ -41,7 +44,8 @@ def event(event_id="event-1", message_id="message-1", thread=None):
 
 
 class FakeTransport:
-    def __init__(self):
+    def __init__(self, conversation_id="conversation"):
+        self.conversation_id = conversation_id
         self.calls = []
         self.fail_send = False
         self.posted = 0
@@ -53,12 +57,12 @@ class FakeTransport:
         if name == "share_agent_resources":
             return copy.deepcopy(self.preferences)
         if name == "list_conversations":
-            return conversation_directory("conversation")
+            return conversation_directory(self.conversation_id)
         if name == "get_message":
             return {
                 "data": {
                     "id": args["message_id"],
-                    "conversation_id": "conversation",
+                    "conversation_id": self.conversation_id,
                     "authorWorkspaceMembershipId": "human",
                     "content": "Hello",
                 }
@@ -700,10 +704,162 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.state.started("event-2"))
         self.assertFalse(self.state.completed("event-2"))
 
-    async def test_unsolicited_or_cross_conversation_sends_are_rejected(self):
+    async def test_cross_conversation_send_during_a_turn_is_rejected(self):
+        refused = []
+
+        async def elsewhere(ref, message, disabled):
+            with self.assertRaises(SetupRequired):
+                await delivery.send("workspace/agent/another-conversation", "hi")
+            refused.append(True)
+            await delivery.send(delivery.chat_id(ref), "Hello back")
+
+        delivery = self.delivery(elsewhere)
+        await delivery.handle(event())
+        self.assertEqual(refused, [True])
+        self.assertFalse(
+            [call for call in self.transport.calls if call[0] == "send_message"]
+        )
+    async def test_send_outside_a_turn_posts_a_new_top_level_message(self):
         delivery = self.delivery()
+        message_id = await delivery.send(f"workspace/agent/{CHANNEL_ONE}", "Daily report")
+        self.assertEqual(message_id, "status-1")
+        self.assertIn(
+            ("send_message", {"conversation_id": CHANNEL_ONE, "markdown_content": "Daily report"}),
+            self.transport.calls,
+        )
+        self.assertFalse(
+            [call for call in self.transport.calls if call[0] == "reply_to_message"]
+        )
+
+    async def test_top_level_posts_refetch_the_send_toggle(self):
+        delivery = self.delivery()
+        tool = {
+            "id": "ando:send",
+            "name": "send_message",
+            "description": "Post in Ando",
+            "enabled": True,
+        }
+        self.transport.preferences = {"disabled_tool_ids": [], "tools": [tool]}
+        await delivery.send(CHANNEL_ONE, "Before disabling")
+        self.transport.preferences = {
+            "disabled_tool_ids": ["ando:send"],
+            "tools": [{**tool, "enabled": False}],
+        }
+        with self.assertRaisesRegex(SetupRequired, "posting is disabled"):
+            await delivery.send(CHANNEL_ONE, "Must not post")
+        posts = [args for name, args in self.transport.calls if name == "send_message"]
+        self.assertEqual([args["markdown_content"] for args in posts], ["Before disabling"])
+
+        self.transport.preferences = {"disabled_tool_ids": [], "tools": [tool]}
+        await delivery.send(CHANNEL_ONE, "After enabling")
+        posts = [args for name, args in self.transport.calls if name == "send_message"]
+        self.assertEqual(
+            [args["markdown_content"] for args in posts],
+            ["Before disabling", "After enabling"],
+        )
+        preference_reads = [name for name, _ in self.transport.calls if name == "share_agent_resources"]
+        self.assertEqual(len(preference_reads), 3)
+        self.assertEqual(self.dispatch_count, 0)
+
+    async def test_top_level_post_accepts_a_bare_conversation_id(self):
+        await self.delivery().send(CHANNEL_TWO, "Hi team")
+        self.assertIn(
+            ("send_message", {"conversation_id": CHANNEL_TWO, "markdown_content": "Hi team"}),
+            self.transport.calls,
+        )
+
+    async def test_proactive_destinations_reject_aliases_before_any_server_call(self):
+        for target in ("#reports", "reports", "workspace/agent/#reports"):
+            with self.subTest(target=target), self.assertRaisesRegex(SetupRequired, "conversation UUID"):
+                await self.delivery().post_proactive(target, "Report", thread_id="root")
+        self.assertEqual(self.transport.calls, [])
+
+    async def test_proactive_destination_preserves_the_stored_uuid_spelling(self):
+        await self.delivery().post_proactive(CHANNEL_ONE.upper(), "Report")
+        posts = [args for name, args in self.transport.calls if name == "send_message"]
+        self.assertEqual(posts, [{"conversation_id": CHANNEL_ONE.upper(), "markdown_content": "Report"}])
+
+    async def test_top_level_post_refuses_another_agents_chat(self):
         with self.assertRaises(SetupRequired):
-            await delivery.send("another-conversation", "hi")
+            await self.delivery().send(f"workspace/other-agent/{CHANNEL_ONE}", "x")
+        self.assertFalse(
+            [call for call in self.transport.calls if call[0] == "send_message"]
+        )
+
+    async def test_top_level_post_respects_allowed_conversations(self):
+        delivery = self.delivery()
+        delivery.allowed_conversations = {CHANNEL_ONE}
+        with self.assertRaises(SetupRequired):
+            await delivery.send(CHANNEL_TWO, "x")
+        await delivery.send(CHANNEL_ONE, "ok")
+        posts = [args for name, args in self.transport.calls if name == "send_message"]
+        self.assertEqual([args["conversation_id"] for args in posts], [CHANNEL_ONE])
+
+    async def test_silent_reply_outside_a_turn_posts_nothing(self):
+        self.assertIsNone(await self.delivery().send(CHANNEL_ONE, "NO_REPLY"))
+        self.assertFalse(
+            [call for call in self.transport.calls if call[0] == "send_message"]
+        )
+
+    async def test_proactive_send_with_thread_id_posts_to_the_named_chat_and_thread(self):
+        message_id = await self.delivery().send(
+            CHANNEL_ONE, "Daily KPI update", thread_id="root-msg-1"
+        )
+        self.assertEqual(message_id, "status-1")
+        self.assertEqual(
+            [args for name, args in self.transport.calls if name == "send_message"],
+            [{"conversation_id": CHANNEL_ONE, "thread_root_message_id": "root-msg-1",
+              "markdown_content": "Daily KPI update"}],
+        )
+        self.assertFalse(any(name == "reply_to_message" for name, _ in self.transport.calls))
+
+    async def test_proactive_send_with_thread_id_enforces_allowed_conversations(self):
+        delivery = MessageDelivery(
+            self.transport,
+            self.state,
+            "workspace",
+            "agent",
+            ["human"],
+            None,
+            allowed_conversations=[CHANNEL_ONE],
+        )
+        with self.assertRaisesRegex(SetupRequired, "allowed_conversations"):
+            await delivery.send(
+                CHANNEL_TWO, "Daily KPI update", thread_id="root-msg-other"
+            )
+        self.assertEqual(self.transport.calls, [])
+
+    async def test_invalid_thread_target_never_falls_back_to_a_top_level_post(self):
+        for thread_id in ("", " ", 123, False):
+            with self.subTest(thread_id=thread_id), self.assertRaises(ValueError):
+                await self.delivery().send(CHANNEL_ONE, "Report", thread_id=thread_id)
+        self.assertEqual(self.transport.calls, [])
+
+    async def test_threaded_proactive_post_obeys_send_toggle(self):
+        self.transport.preferences = {
+            "disabled_tool_ids": ["ando:send"],
+            "tools": [{"id": "ando:send", "name": "send_message",
+                       "description": "Post in Ando", "enabled": False}],
+        }
+        with self.assertRaisesRegex(SetupRequired, "posting is disabled"):
+            await self.delivery().send(CHANNEL_ONE, "Report", thread_id="root")
+        self.assertEqual([name for name, _ in self.transport.calls], ["share_agent_resources"])
+
+    async def test_thread_send_refusal_is_not_retried_as_a_top_level_post(self):
+        from unittest.mock import AsyncMock
+
+        self.transport.call = AsyncMock(side_effect=[
+            {"disabled_tool_ids": [], "tools": []},
+            ToolError("Target is outside the named chat", "validation_error"),
+        ])
+        with self.assertRaises(ToolError):
+            await self.delivery().send(CHANNEL_ONE, "Report", thread_id="other-root")
+        self.assertEqual(self.transport.call.await_count, 2)
+        self.assertEqual(self.transport.call.call_args.args, (
+            "send_message", {"conversation_id": CHANNEL_ONE, "markdown_content": "Report",
+                             "thread_root_message_id": "other-root"},
+        ))
+
 
     async def test_disabled_host_tool_prevents_generation_entirely(self):
         self.transport.preferences = {
@@ -875,6 +1031,35 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         await self.delivery().handle(event())
         with self.assertRaises(ValueError):
             self.state.retry_after_review("event-1")
+
+    async def test_incoming_turn_reads_context_after_an_inflight_proactive_post(self):
+        self.transport.conversation_id = CHANNEL_ONE
+        delivery = self.delivery()
+        posting, finish = asyncio.Event(), asyncio.Event()
+        confirmed = False
+        original_call = self.transport.call
+
+        async def call(name, args):
+            nonlocal confirmed
+            if name == "send_message":
+                posting.set()
+                await finish.wait()
+                result = await original_call(name, args)
+                confirmed = True
+                return result
+            if name == "get_message":
+                self.assertTrue(confirmed, "The turn read context before the proactive write finished")
+            return await original_call(name, args)
+
+        self.transport.call = call
+        report = asyncio.create_task(delivery.post_proactive(CHANNEL_ONE, "Report"))
+        await asyncio.wait_for(posting.wait(), 5)
+        turn = asyncio.create_task(delivery.handle(event(conversation_id=CHANNEL_ONE)))
+        # Give admission a turn while the earlier network write is still pending.
+        await asyncio.sleep(0)
+        finish.set()
+        await asyncio.wait_for(asyncio.gather(report, turn), 5)
+        self.assertTrue(self.state.completed("event-1"))
 
     def test_state_cannot_be_reused_for_another_agent(self):
         with self.assertRaises(ValueError):

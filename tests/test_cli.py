@@ -362,7 +362,7 @@ class ReceivingTestCommand(unittest.IsolatedAsyncioTestCase):
 
     async def test_counts_waiting_items_on_later_inbox_pages(self):
         TestTransport.inbox = [{"type": "direct_message"}]
-        TestTransport.later_inbox = [{"type": "mention", "recovery": {"tool": "future_tool"}}]
+        TestTransport.later_inbox = [{"type": "notice", "recovery": {"tool": "future_tool"}}]
         output, code, _ = await self.run_test(Socket([{"type": "hello"}]))
         self.assertEqual(code, 1)
         self.assertIn("2 message item(s) waiting, 1 this plugin can't answer", output)

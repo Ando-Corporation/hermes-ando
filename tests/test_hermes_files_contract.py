@@ -85,6 +85,47 @@ class HermesFilesContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.replies(), [{"markdown_content": "Here is the report."}, {"file_ids": ["file-1"]}])
         self.assertEqual(self.transport.ando.stored["file-1"], PDF)
 
+    async def test_live_cron_attachment_cannot_borrow_an_active_turn_outbox(self):
+        from cron.scheduler_delivery import _deliver_result
+        from gateway.config import GatewayConfig, Platform
+
+        document = self.cached("documents", "scheduled.pdf", PDF)
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def handler(incoming):
+            started.set()
+            await finish.wait()
+            return f"Human answer\nMEDIA:{document}"
+
+        self.adapter.set_message_handler(handler)
+        turn = asyncio.create_task(self.adapter._delivery.handle(event(thread="active-thread")))
+        await asyncio.wait_for(started.wait(), 5)
+        job = {"id": "daily-report", "deliver": "origin", "origin": {
+            "platform": "ando", "chat_id": "workspace/agent/conversation",
+            "thread_id": "scheduled-thread",
+        }}
+        config = GatewayConfig(platforms={Platform("ando"): self.adapter.config})
+        try:
+            with (
+                patch("gateway.config.load_gateway_config", return_value=config),
+                patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}),
+            ):
+                error = await asyncio.wait_for(asyncio.to_thread(
+                    _deliver_result, job, f"MEDIA:{document}",
+                    {Platform("ando"): self.adapter}, asyncio.get_running_loop(),
+                ), 10)
+            self.assertIn("media send failed", error)
+            self.assertEqual(self.state.replies("event-1"), [])
+            self.assertEqual(self.state.pending_uploads("event-1"), [])
+            self.assertEqual(self.transport.ando.stored, {})
+        finally:
+            finish.set()
+            await asyncio.wait_for(turn, 10)
+        self.assertTrue(self.state.completed("event-1"))
+        self.assertEqual(self.replies(), [
+            {"markdown_content": "Human answer"}, {"file_ids": ["file-1"]},
+        ])
+
     async def test_media_only_turn_succeeds_with_the_attachment_as_its_reply(self):
         png = self.cached("images", "chart.png", PNG)
         await self.turn(f"MEDIA:{png}")

@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from test_delivery import FakeTransport, event
+from test_delivery import CHANNEL_ONE, CHANNEL_TWO, FakeTransport, event
 
 
 def hermes_has_display_tiers():
@@ -99,6 +99,100 @@ class HermesContractTests(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertFalse(await self.adapter.connect())
         self.assertEqual(self.adapter.fatal_error_code, "lock_conflict")
+
+    async def test_live_cron_send_preserves_the_thread_metadata(self):
+        from tools import send_message_tool
+
+        with patch.object(send_message_tool, "_live_adapter", return_value=(None, self.adapter)):
+            result = await send_message_tool._send_via_adapter(
+                "ando", self.adapter.config, CHANNEL_TWO, "Scheduled report", thread_id="root-1"
+            )
+        self.assertTrue(result["success"])
+        self.assertEqual(self.transport.calls[-1], (
+            "send_message", {"conversation_id": CHANNEL_TWO, "markdown_content": "Scheduled report",
+                             "thread_root_message_id": "root-1"},
+        ))
+
+    async def test_live_cron_posts_elsewhere_or_reports_busy_without_waiting_for_the_turn(self):
+        from cron.scheduler_delivery import _deliver_result
+        from gateway.config import GatewayConfig, HomeChannel, Platform
+
+        cases = [("origin", CHANNEL_ONE, destination, thread) for destination, thread in (
+            (CHANNEL_ONE, None), (CHANNEL_ONE, "active-thread"),
+            (CHANNEL_TWO, None), (CHANNEL_TWO, "scheduled-thread"),
+        )]
+        # Home targets bypass Hermes's explicit-target parser. They must reach
+        # the same UUID destination checks, including in fallback delivery.
+        cases += [("ando", CHANNEL_ONE, destination, "active-thread") for destination in (
+            "#reports", "reports", CHANNEL_ONE.upper(), CHANNEL_TWO.upper(),
+        )]
+        # Ando can store case variants as distinct chats. Match the exact
+        # incoming ID and preserve outbound spelling, rather than folding case.
+        cases.append(("ando", CHANNEL_ONE.upper(), CHANNEL_ONE.upper(), "active-thread"))
+        for deliver, incoming_chat, destination, thread in cases:
+            with self.subTest(deliver=deliver, incoming_chat=incoming_chat, destination=destination, thread=thread):
+                self.transport.conversation_id = incoming_chat
+                started, finish = asyncio.Event(), asyncio.Event()
+
+                async def handler(incoming):
+                    started.set()
+                    await finish.wait()
+                    return "Answer to the human"
+
+                self.adapter.set_message_handler(handler)
+                event_id = f"event-{deliver}-{incoming_chat}-{destination}-{thread}"
+                turn = asyncio.create_task(self.adapter._delivery.handle(
+                    event(event_id, f"message-{thread}", "active-thread", conversation_id=incoming_chat)
+                ))
+                await asyncio.wait_for(started.wait(), 5)
+                active = self.adapter._delivery.active
+                chat = f"workspace/agent/{destination}"
+                self.adapter.config.home_channel = HomeChannel(
+                    platform=Platform("ando"), chat_id=destination, name="Reports", thread_id=thread,
+                )
+                job = {"id": "daily-report", "deliver": deliver, "origin": {
+                    "platform": "ando", "chat_id": chat, "thread_id": thread,
+                }}
+                config = GatewayConfig(platforms={Platform("ando"): self.adapter.config})
+                loop = asyncio.get_running_loop()
+                runner = SimpleNamespace(adapters={Platform("ando"): self.adapter}, _gateway_loop=loop)
+                first_call = len(self.transport.calls)
+                try:
+                    with (
+                        patch("gateway.config.load_gateway_config", return_value=config),
+                        patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}),
+                        patch("gateway.run._gateway_runner_ref", return_value=runner),
+                        # Exercise Hermes's real timeout/fallback behavior without
+                        # waiting a minute. The incoming turn stays blocked throughout.
+                        patch("cron.scheduler_delivery._LIVE_SEND_CONFIRM_TIMEOUT_SECS", 0.1),
+                    ):
+                        error = await asyncio.wait_for(asyncio.to_thread(
+                            _deliver_result, job, "Scheduled report",
+                            {Platform("ando"): self.adapter}, loop,
+                        ), 5)
+                    self.assertFalse(turn.done())
+                    self.assertIs(self.adapter._delivery.active, active)
+                    self.assertEqual(self.state.replies(event_id), [])
+                    posts = [args for name, args in self.transport.calls[first_call:] if name == "send_message"]
+                    if destination in ("#reports", "reports"):
+                        self.assertIsNotNone(error)
+                        self.assertEqual(posts, [])
+                    elif destination == incoming_chat:
+                        self.assertIsNotNone(error)
+                        self.assertIn("busy", error)
+                        self.assertEqual(posts, [])
+                    else:
+                        self.assertIsNone(error)
+                        args = {"conversation_id": destination, "markdown_content": "Scheduled report"}
+                        if thread is not None:
+                            args["thread_root_message_id"] = thread
+                        self.assertEqual(posts, [args])
+                finally:
+                    finish.set()
+                    await asyncio.wait_for(turn, 5)
+                replies = self.state.replies(event_id)
+                self.assertEqual(len(replies), 1)
+                self.assertEqual(replies[0][2]["markdown_content"], "Answer to the human")
 
     def test_registration_without_display_tiers_still_loads(self):
         # Hermes before v0.21.6 rejects display_tier; the plugin must still

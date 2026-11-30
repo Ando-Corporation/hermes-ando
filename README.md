@@ -103,6 +103,38 @@ its recovery tool and handling state, each turn started and reply sent, and a
 warning whenever `allowed_users` or `allowed_conversations` skips a message.
 DEBUG logging adds frame acknowledgements and empty sweeps.
 
+Outside a turn, the agent can also start its own post. A send with
+no active turn, such as a scheduled Hermes job delivering to a home channel,
+posts a new message with `send_message`. A `thread_id` targets that thread
+using `thread_root_message_id`; Ando verifies it belongs to the named chat.
+Name the chat as this agent's namespaced chat ID or a bare Ando conversation ID. `allowed_conversations`
+and Ando's own permissions still apply, and these posts are not resent after
+a restart. Independent text posts in the running gateway can send to other
+chats while a turn is active. A post to the chat being answered returns a busy
+error before sending; retry after that turn finishes. This applies to all
+threads in the active chat and avoids making its pending answer stale. Posts
+also return busy if another independent send is in progress; they are not
+queued or reported delivered while waiting. Only the task answering
+an incoming message can append text or attachments to that reply's saved outbox.
+Scheduled attachments are refused; a job containing text and a file may post
+the text before Hermes reports that its attachment failed.
+
+`hermes send --to ando:<conversation_id>` and cron delivery in a separate
+process use the same profile's saved connection through the registered
+standalone sender; the gateway does not have to be running. Standalone sends
+support text only. The sender refuses any files passed to it before posting.
+Hermes can discard missing or policy-denied files before calling the plugin;
+in that case it may post the text and then report incomplete delivery. Keep
+standalone reports text-only and check the destination before retrying a failed
+request that included files.
+Use `ando:<conversation_id>:<thread_message_id>` to target an existing thread.
+The chat may also be `workspace_id/agent_membership_id/conversation_id`; IDs
+use Ando's hyphenated UUID format and do not need a Hermes directory entry.
+Configured home channels follow the same UUID requirement; chat names and
+aliases such as `#reports` are not supported. Copy the ID exactly: Ando stores
+chat IDs case-sensitively, and the plugin preserves that spelling for the busy
+check and the write.
+
 Message IDs deduplicate live/recovery overlap. Replies are frozen in SQLite
 before sending and retried with identical idempotency keys and content. A turn
 that stops before its reply is prepared (a crash, a restart or a failed
@@ -155,8 +187,10 @@ the configuration; restart the gateway to apply, retaining identity and state.
 This release is sequential. The receiver does not install all
 Ando tools in the model. Hermes keeps its own model/tool configuration; the
 adapter enforces Ando restrictions it can implement and stops when host-tool
-preferences cannot be enforced. Streaming edits, proactive sends,
-and automatic OS service installation are outside this release.
+preferences cannot be enforced. Streaming edits and automatic OS service
+installation are outside this release. Proactive sends (live gateway sends
+without an active turn, `hermes send`, and out-of-process cron delivery) post
+via `send_message`, with `thread_root_message_id` when a thread target is given.
 
 ## Files
 

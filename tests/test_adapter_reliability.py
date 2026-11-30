@@ -1,0 +1,256 @@
+import importlib
+from pathlib import Path
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import AsyncMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+
+def _stub_hermes_modules(hermes_home, *, cache_image_from_url=None, acquire_lock=None, release_lock=None):
+    gateway = types.ModuleType("gateway")
+    gateway_config = types.ModuleType("gateway.config")
+    gateway_config.Platform = str
+
+    gateway_platforms = types.ModuleType("gateway.platforms")
+    gateway_platforms_base = types.ModuleType("gateway.platforms.base")
+
+    class BasePlatformAdapter:
+        def __init__(self, config, platform):
+            self.config = config
+            self.platform = platform
+            self._session_tasks = {}
+            self.fatal_errors = []
+            self.connected = False
+
+        def _set_fatal_error(self, code, message, retryable=False):
+            self.fatal_errors.append((code, message, retryable))
+
+        def _mark_connected(self):
+            self.connected = True
+
+        def _mark_disconnected(self):
+            self.connected = False
+
+    gateway_platforms_base.BasePlatformAdapter = BasePlatformAdapter
+    gateway_platforms_base.SendResult = types.SimpleNamespace
+    if cache_image_from_url is not None:
+        gateway_platforms_base.cache_image_from_url = cache_image_from_url
+
+    gateway_platforms_event = types.ModuleType("gateway.platforms.event")
+    gateway_platforms_event.MessageEvent = dict
+    gateway_platforms_event.MessageType = types.SimpleNamespace(TEXT="text")
+    gateway_platforms_event.ProcessingOutcome = types.SimpleNamespace(SUCCESS="ok")
+
+    gateway_session = types.ModuleType("gateway.session")
+    gateway_session.SessionSource = dict
+
+    gateway_status = types.ModuleType("gateway.status")
+    gateway_status.acquire_scoped_lock = acquire_lock or (lambda *_args: True)
+    gateway_status.release_scoped_lock = release_lock or (lambda *_args: None)
+
+    gateway_display_config = types.ModuleType("gateway.display_config")
+    gateway_display_config.resolve_display_setting = lambda cfg, platform, key: (
+        cfg.get("display", {}).get("platforms", {}).get(platform, {}).get(key)
+    )
+
+    hermes_cli = types.ModuleType("hermes_cli")
+    hermes_cli_config = types.ModuleType("hermes_cli.config")
+    hermes_cli_config.load_config = lambda: {
+        "display": {
+            "platforms": {
+                "ando": {
+                    "tool_progress": "off",
+                    "interim_assistant_messages": False,
+                }
+            }
+        }
+    }
+
+    hermes_constants = types.ModuleType("hermes_constants")
+    hermes_constants.get_hermes_home = lambda: str(hermes_home)
+
+    return {
+        "gateway": gateway,
+        "gateway.config": gateway_config,
+        "gateway.platforms": gateway_platforms,
+        "gateway.platforms.base": gateway_platforms_base,
+        "gateway.platforms.event": gateway_platforms_event,
+        "gateway.session": gateway_session,
+        "gateway.status": gateway_status,
+        "gateway.display_config": gateway_display_config,
+        "hermes_cli": hermes_cli,
+        "hermes_cli.config": hermes_cli_config,
+        "hermes_constants": hermes_constants,
+    }
+
+
+class AdapterReliabilityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_connect_releases_scoped_lock_and_sets_fatal_error_when_delivery_state_fails(
+        self,
+    ):
+        from plugin.state import DeliveryState
+
+        released = []
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            # Pre-populate the sqlite file with a different workspace identity so DeliveryState raises ValueError.
+            db_path = home / "ando" / "agent.sqlite3"
+            state = DeliveryState(db_path, "other-workspace", "agent")
+            state.close()
+
+            stubs = _stub_hermes_modules(
+                home,
+                acquire_lock=lambda *_args: True,
+                release_lock=lambda platform, key: released.append((platform, key)),
+            )
+            with patch.dict(sys.modules, stubs):
+                sys.modules.pop("plugin.adapter", None)
+                adapter_mod = importlib.import_module("plugin.adapter")
+                config = types.SimpleNamespace(
+                    extra={
+                        "credential_mode": "invitation",
+                        "workspace_id": "workspace",
+                        "membership_id": "agent",
+                        "installer_id": "human",
+                    }
+                )
+                adapter = adapter_mod.AndoAdapter(config)
+                ok = await adapter.connect()
+                sys.modules.pop("plugin.adapter", None)
+
+        self.assertFalse(ok)
+        self.assertEqual(released, [("ando", "workspace:agent")])
+        self.assertEqual(len(adapter.fatal_errors), 1)
+        self.assertEqual(adapter.fatal_errors[0][0], "setup_required")
+        self.assertIn("different agent", adapter.fatal_errors[0][1])
+
+    async def test_local_image_handles_file_localhost_non_local_host_and_url_fragments(
+        self,
+    ):
+        cache_mock = AsyncMock(return_value="/tmp/cached.png")
+        with tempfile.TemporaryDirectory() as tmp:
+            stubs = _stub_hermes_modules(Path(tmp), cache_image_from_url=cache_mock)
+            with patch.dict(sys.modules, stubs):
+                sys.modules.pop("plugin.adapter", None)
+                adapter_mod = importlib.import_module("plugin.adapter")
+                self.assertEqual(
+                    await adapter_mod._local_image("file://localhost/tmp/pic%201.png"),
+                    "/tmp/pic 1.png",
+                )
+                self.assertEqual(
+                    await adapter_mod._local_image("file:///tmp/pic.png"),
+                    "/tmp/pic.png",
+                )
+                self.assertIsNone(
+                    await adapter_mod._local_image("file://remote-host/share/pic.png")
+                )
+                result = await adapter_mod._local_image(
+                    "https://example.com/assets/photo.webp?size=lg#preview"
+                )
+                self.assertEqual(result, "/tmp/cached.png")
+                cache_mock.assert_awaited_once_with(
+                    "https://example.com/assets/photo.webp?size=lg#preview",
+                    ".webp",
+                )
+                self.assertIsNone(
+                    await adapter_mod._local_image("https://[bad/image.png")
+                )
+                sys.modules.pop("plugin.adapter", None)
+
+    async def test_send_multiple_images_continues_past_malformed_url_and_warns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stubs = _stub_hermes_modules(Path(tmp))
+            with patch.dict(sys.modules, stubs):
+                sys.modules.pop("plugin.adapter", None)
+                adapter_mod = importlib.import_module("plugin.adapter")
+                config = types.SimpleNamespace(extra={})
+                adapter = adapter_mod.AndoAdapter(config)
+                sent_batches = []
+                warnings = []
+
+                async def fake_send_files(chat_id, paths, caption=None):
+                    sent_batches.append((chat_id, paths, caption))
+                    return types.SimpleNamespace(success=True, message_id="msg-1")
+
+                async def fake_warn(chat_id, count, metadata):
+                    warnings.append((chat_id, count, metadata))
+
+                adapter._send_files = fake_send_files
+                adapter._warn_images_missing = fake_warn
+                result = await adapter.send_multiple_images(
+                    "chat-1",
+                    [
+                        ("https://[bad/image.png", "broken"),
+                        ("file:///tmp/valid.png", "valid"),
+                    ],
+                )
+                sys.modules.pop("plugin.adapter", None)
+
+        self.assertTrue(result.success)
+        self.assertEqual(sent_batches, [("chat-1", [("/tmp/valid.png", None)], "valid")])
+        self.assertEqual(warnings, [("chat-1", 1, None)])
+
+    async def test_standalone_refuses_media_and_missing_config_before_connecting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(sys.modules, _stub_hermes_modules(Path(tmp))):
+                sys.modules.pop("plugin.adapter", None)
+                adapter_mod = importlib.import_module("plugin.adapter")
+                pconfig = types.SimpleNamespace(extra={
+                    "credential_mode": "invitation", "workspace_id": "workspace",
+                    "membership_id": "agent", "installer_id": "human",
+                })
+                with patch.object(adapter_mod, "AndoTransport") as transport:
+                    with_media = await adapter_mod.standalone_send(
+                        pconfig, "channel", "Report", media_files=[("/tmp/chart.png", False)]
+                    )
+                    unconfigured = await adapter_mod.standalone_send(
+                        types.SimpleNamespace(extra={}), "channel", "Report"
+                    )
+                    transport.assert_not_called()
+                sys.modules.pop("plugin.adapter", None)
+        self.assertIn("text only", with_media["error"])
+        self.assertIn("not configured", unconfigured["error"])
+
+    def test_register_wires_standalone_sender_fn_when_supported(self):
+        import dataclasses
+
+        @dataclasses.dataclass
+        class EntryWithStandalone:
+            display_tier: str = "low"
+            standalone_sender_fn: object = None
+            parse_target_ref_fn: object = None
+
+        @dataclasses.dataclass
+        class LegacyEntry:
+            display_tier: str = "low"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stubs = _stub_hermes_modules(Path(tmp))
+            reg_mod = types.ModuleType("gateway.platform_registry")
+            reg_mod.PlatformEntry = EntryWithStandalone
+            stubs["gateway.platform_registry"] = reg_mod
+            with patch.dict(sys.modules, stubs):
+                sys.modules.pop("plugin.adapter", None)
+                adapter_mod = importlib.import_module("plugin.adapter")
+                recorded = []
+                ctx = types.SimpleNamespace(
+                    register_platform=lambda **kw: recorded.append(kw)
+                )
+                adapter_mod.register(ctx)
+                self.assertIs(
+                    recorded[0].get("standalone_sender_fn"),
+                    adapter_mod.standalone_send,
+                )
+                self.assertIs(recorded[0]["parse_target_ref_fn"], adapter_mod.parse_send_target)
+                reg_mod.PlatformEntry = LegacyEntry
+                adapter_mod.register(ctx)
+                self.assertNotIn("standalone_sender_fn", recorded[1])
+                self.assertNotIn("parse_target_ref_fn", recorded[1])
+                sys.modules.pop("plugin.adapter", None)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -29,7 +29,8 @@ SUPPORTED_RECOVERY_TOOLS = {"get_message", "get_messages_by_time_range"}
 # Items that can answer a running turn's approval prompt. Ando lists a
 # top-level channel message that mentions no one as a "notice", so a member
 # who types /approve in the channel instead of the prompt's thread still
-# answers it. Notices never start a turn of their own (see sweep).
+# answers it. Other message-backed notices start turns in sweep; consumed
+# approval replies are marked complete so they cannot start another turn.
 APPROVAL_REPLY_TYPES = {"mention", "direct_message", "reply", "notice"}
 
 
@@ -311,6 +312,7 @@ class InboxRecovery:
                         "mention",
                         "direct_message",
                         "reply",
+                        "notice",
                     } and item.get("message_id"):
                         found += 1
                         await self.handle(item)
@@ -732,7 +734,27 @@ class InboxRecovery:
                 },
             }
         }
-        await self.delivery.handle(frame, history=messages or None)
+        seen_through = None
+        if recovery["tool"] == "get_messages_by_time_range" and messages:
+            if all(m.get("created_at") is not None for m in messages):
+                newest = max(
+                    messages,
+                    key=lambda m: (str(m.get("created_at")), str(m.get("id") or "")),
+                )
+            else:
+                newest = messages[-1]
+            newest_id = newest.get("id")
+            if (
+                isinstance(newest_id, str)
+                and newest_id
+                and newest_id not in {item["message_id"], item.get("thread_root_message_id")}
+            ):
+                seen_through = newest_id
+        await self.delivery.handle(
+            frame,
+            history=messages or None,
+            seen_through_message_id=seen_through,
+        )
         for message_id in covered:
             state.complete(f"message:{message_id}")
         state.set(pending_key, "")

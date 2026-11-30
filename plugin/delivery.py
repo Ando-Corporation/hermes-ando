@@ -1,10 +1,11 @@
 """Ando event -> one Hermes turn -> durable, idempotent Ando reply."""
 
+import asyncio
 import contextlib
 import logging
 
 from . import files
-from .protocol import SetupRequired, is_silent_reply, message_reference
+from .protocol import DeliveryBusy, SetupRequired, conversation_uuid, is_silent_reply, message_reference
 from .transport import ToolError
 
 try:
@@ -124,6 +125,11 @@ class MessageDelivery:
         self.allowed_users = None if allowed_users is None else set(allowed_users)
         self.allowed_conversations = set(allowed_conversations or [])
         self.dispatch = dispatch
+        # Incoming turns are serialized. Brief admission around a proactive
+        # write keeps a new turn from reading context before that write lands.
+        self._turn_lock = asyncio.Lock()
+        self._posting_lock = asyncio.Lock()
+        self._receiving_conversation = None
         self.active = None
         self.ordinal = 0
         self.disabled_names = set()
@@ -183,6 +189,20 @@ class MessageDelivery:
         if ref is None:
             logger.debug("Ando event is not another member's new message; no turn")
             return
+        if self.active and self.active["event_id"] == ref["event_id"]:
+            logger.debug("Ando message %s is already being answered", ref["message_id"])
+            return
+        async with self._turn_lock:
+            async with self._posting_lock:
+                self._receiving_conversation = ref["conversation_id"]
+            try:
+                return await self._handle(
+                    ref, history, preface, check_back, seen_through_message_id
+                )
+            finally:
+                self._receiving_conversation = None
+
+    async def _handle(self, ref, history, preface, check_back, seen_through_message_id):
         if self.state.completed(ref["event_id"]):
             logger.debug("Ando message %s was already answered", ref["message_id"])
             return
@@ -267,9 +287,6 @@ class MessageDelivery:
                 + "\nCurrent request:\n"
                 + (message.get("content") or "[attachment]"),
             }
-        if self.active and self.active["event_id"] == ref["event_id"]:
-            logger.debug("Ando message %s is already being answered", ref["message_id"])
-            return
         if self.state.started(ref["event_id"]) and not (
             self.state.replies(ref["event_id"])
             or self.state.pending_uploads(ref["event_id"])
@@ -498,12 +515,88 @@ class MessageDelivery:
             )
         self.silent_completed = True
 
-    async def send(self, chat_id, content):
+    async def send(self, chat_id, content, *, thread_id=None):
+        if self.active is None:
+            # No turn is running, so this is not a reply: the agent starts a
+            # post of its own, such as a scheduled Hermes job delivering to a
+            # channel. During a turn, a send elsewhere is still refused, so a
+            # turn's answer never lands in the wrong chat.
+            return await self.post_proactive(chat_id, content, thread_id=thread_id)
         if is_silent_reply(content):
             self.end_silently(chat_id)
             return None
         ref, tool, args = self._reply_call(chat_id, content)
         return await self._send_frozen(ref, tool, args)
+
+    def conversation_for(self, chat_id):
+        """The Ando conversation a Hermes chat ID names, or SetupRequired.
+
+        Accepts this agent's namespaced chat ID or a bare conversation ID, so
+        a home channel can be configured with either.
+        """
+        if not isinstance(chat_id, str) or not chat_id.strip():
+            raise SetupRequired("An Ando post needs a conversation")
+        parts = chat_id.strip().split("/")
+        if len(parts) == 3:
+            if parts[:2] != [self.workspace_id, self.membership_id]:
+                raise SetupRequired("That chat belongs to another Ando agent")
+            conversation_id = parts[2]
+        elif len(parts) == 1:
+            conversation_id = parts[0]
+        else:
+            raise SetupRequired("Malformed Ando chat ID")
+        if not conversation_id:
+            raise SetupRequired("An Ando post needs a conversation")
+        conversation_id = conversation_uuid(conversation_id)
+        if (
+            self.allowed_conversations
+            and conversation_id not in self.allowed_conversations
+        ):
+            raise SetupRequired(
+                "That conversation is not in allowed_conversations"
+            )
+        return conversation_id
+
+    async def post_proactive(self, chat_id, content, *, thread_id=None):
+        if is_silent_reply(content):
+            return None
+        conversation_id = self.conversation_for(chat_id)
+        # Hermes assumes a dispatched cron send succeeded after 60 seconds.
+        # Never sit behind a model turn or another send while that clock runs.
+        if self._posting_lock.locked():
+            raise DeliveryBusy("Ando is busy sending a message; retry after it completes")
+        async with self._posting_lock:
+            if conversation_id == self._receiving_conversation:
+                raise DeliveryBusy("Ando is busy answering this chat; retry after its turn finishes")
+            return await self._post_proactive(chat_id, content, thread_id=thread_id)
+
+    async def _post_proactive(self, chat_id, content, *, thread_id=None):
+        """A new message the agent starts itself, outside any turn.
+
+        Ando validates access and that a thread belongs to the named chat in
+        the send_message write. This is an independent post, not an answer to
+        an older message subject to the reply API's newer-message guard.
+        Never goes into a turn's outbox, so a restart does not resend it.
+        """
+        if is_silent_reply(content):
+            return None
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("An Ando post must contain text")
+        conversation_id = self.conversation_for(chat_id)
+        if thread_id is not None and (
+            not isinstance(thread_id, str) or not thread_id.strip()
+        ):
+            raise ValueError("An Ando thread target must be a non-empty message ID")
+        await self.preferences()
+        if "send_message" in self.disabled_names:
+            raise SetupRequired("Ando posting is disabled in Settings > Members")
+        args = {"conversation_id": conversation_id, "markdown_content": content}
+        if thread_id is not None:
+            args["thread_root_message_id"] = thread_id.strip()
+        result = await self.transport.call("send_message", args)
+        message_id = self._message_id(result)
+        logger.info("Ando proactive post %s in %s", message_id, conversation_id)
+        return message_id
 
     async def send_files(self, chat_id, paths, caption=None):
         """One durable reply carrying local files: frozen, uploaded once, posted once.

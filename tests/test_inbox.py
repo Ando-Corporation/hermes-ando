@@ -125,6 +125,40 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("scope", self.transport.sweeps[0])
         self.assertTrue(self.transport.archived)
 
+    async def test_notice_with_message_starts_one_turn_and_can_end_silently(self):
+        item = {**self.message_item(), "type": "notice"}
+        original = self.transport.call
+
+        async def notice_inbox(name, args):
+            if name == "get_agent_inbox":
+                return {"items": [item], "page": {"has_more": False}}
+            return await original(name, args)
+
+        async def silent(ref, message, disabled):
+            self.turns.append(message)
+            await self.delivery.send(self.delivery.chat_id(ref), "NO_REPLY")
+
+        self.transport.call = notice_inbox
+        self.delivery.dispatch = silent
+        await self.inbox.sweep()
+        await self.inbox.sweep()
+        self.assertEqual(len(self.turns), 1)
+        self.assertTrue(self.state.completed("message:message-2"))
+        self.assertEqual(self.transport.calls[-1][1]["state"], "handled")
+        self.assertFalse(any(
+            name in {"send_message", "reply_to_message", "report_problem"}
+            for name, _ in self.transport.calls
+        ))
+
+    async def test_notice_without_message_does_not_start_or_claim_a_turn(self):
+        async def notice_inbox(name, args):
+            self.assertEqual(name, "get_agent_inbox")
+            return {"items": [{"type": "notice"}], "page": {"has_more": False}}
+
+        self.transport.call = notice_inbox
+        await self.inbox.sweep()
+        self.assertEqual(self.turns, [])
+
     async def test_competing_receiver_never_generates(self):
         self.transport.conflict = True
         with self.assertRaises(SetupRequired):
@@ -211,6 +245,42 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
             args for name, args in self.transport.calls if name == "reply_to_message"
         ]
         self.assertEqual(sends[0]["message_id"], "message-2")
+
+    async def test_time_range_thread_recovery_seeds_seen_through_from_newest_fetched_reply(
+        self,
+    ):
+        item = {
+            **ITEM,
+            "type": "reply",
+            "message_id": "message-1",
+            "thread_root_message_id": "root",
+        }
+        original = self.transport.call
+
+        async def threaded(name, args):
+            if name == "get_message" and args["message_id"] == "message-1":
+                return {
+                    "data": {
+                        "id": "message-1",
+                        "conversation_id": "conversation",
+                        "authorWorkspaceMembershipId": "human",
+                        "thread_root_id": "root",
+                        "content": "request 1",
+                    }
+                }
+            result = await original(name, args)
+            if name == "get_messages_by_time_range":
+                for message in result["items"]:
+                    message["thread_root_message_id"] = "root"
+            return result
+
+        self.transport.call = threaded
+        await self.inbox.handle(item)
+        sends = [
+            args for name, args in self.transport.calls if name == "reply_to_message"
+        ]
+        self.assertEqual(sends[0]["message_id"], "message-1")
+        self.assertEqual(sends[0]["seen_through_message_id"], "message-2")
 
     async def test_thread_mention_uses_source_root_when_group_has_no_root(self):
         original = self.transport.call
@@ -1072,12 +1142,17 @@ class ApprovalReplyTests(unittest.IsolatedAsyncioTestCase):
         transport = ApprovalTransport(
             {"message-1": "Send the email"}, types={"message-3": "notice"}
         )
-        await self.receiver(transport, reply_after_prompt="/approve").sweep()
+        inbox = self.receiver(transport, reply_after_prompt="/approve")
+        await inbox.sweep()
+        # A redelivered notice already consumed as approval cannot start a turn.
+        transport.handled.discard("inbox-message-3")
+        await inbox.sweep()
+        self.assertTrue(self.state.completed("message:message-3"))
         self.assertEqual(self.turns, ["Send the email"])
         self.assertEqual(self.answers, ["/approve"])
         self.assertEqual(transport.handled, {"inbox-message-1", "inbox-message-3"})
 
-    async def test_top_level_notice_never_starts_its_own_turn(self):
+    async def test_top_level_notice_that_is_not_an_approval_starts_its_own_turn(self):
         transport = ApprovalTransport(
             {"message-1": "Send the email"}, types={"message-3": "notice"}
         )
@@ -1085,9 +1160,9 @@ class ApprovalReplyTests(unittest.IsolatedAsyncioTestCase):
         await inbox.sweep()
         await inbox.sweep()
         self.assertFalse(self.approved.is_set())
-        # Not an approval, and notices are not turns: it stays unhandled.
-        self.assertEqual(self.turns, ["Send the email"])
-        self.assertNotIn("inbox-message-3", transport.handled)
+        self.assertEqual(self.answers, [])
+        self.assertEqual(self.turns, ["Send the email", "also cc Dana"])
+        self.assertIn("inbox-message-3", transport.handled)
 
     async def test_one_prompt_takes_one_reply(self):
         # Two approvals queued for one prompt. Hermes then waits on a second

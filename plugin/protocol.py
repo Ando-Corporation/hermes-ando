@@ -1,12 +1,39 @@
 """Provider-independent checks for the documented ando.realtime.v1 wire shape."""
 
+import re
 from urllib.parse import urlsplit
 
 PROTOCOL = "ando.realtime.v1"
 
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
+
+
+def conversation_uuid(value):
+    """Require a chat UUID; preserve its case-sensitive stored identity."""
+    if not isinstance(value, str) or not _UUID.fullmatch(value):
+        raise SetupRequired("Ando posts require a conversation UUID; chat names and aliases are not supported")
+    return value
+
+
+def parse_send_target(target_ref):
+    """Hermes target suffix: chat UUID or workspace/agent/chat, plus :thread."""
+    if not isinstance(target_ref, str):
+        return None
+    chat_id, separator, thread_id = target_ref.strip().partition(":")
+    parts = chat_id.split("/")
+    if len(parts) not in {1, 3} or any(not _UUID.fullmatch(part) for part in parts):
+        return None
+    if separator and not _UUID.fullmatch(thread_id):
+        return None
+    return chat_id, thread_id if separator else None
+
 
 class SetupRequired(RuntimeError):
     """A permanent failure: stop rather than silently pair or drop a replay gap."""
+
+
+class DeliveryBusy(RuntimeError):
+    """No send was started; the caller can retry after the current operation."""
 
 
 def resource_origin(resource_url):
