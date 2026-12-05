@@ -88,6 +88,10 @@ class SetupTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ando["extra"]["membership_id"], MEMBER)
             self.assertEqual(ando["extra"]["allowed_conversations"], ["dm"])
             self.assertFalse(ando["gateway_restart_notification"])
+            self.assertEqual(
+                config["display"]["platforms"]["ando"],
+                {"tool_progress": "off", "interim_assistant_messages": False},
+            )
 
     def test_runtime_reconfiguration_replaces_stale_trigger_allowlists(self):
         config = {

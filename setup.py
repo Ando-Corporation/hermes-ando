@@ -15,6 +15,7 @@ import subprocess
 import sys
 from uuid import UUID
 
+from plugin.display import configure_reply_only
 from plugin.protocol import SetupRequired, resource_origin, verify_identity
 from plugin.transport import AndoTransport
 
@@ -137,6 +138,7 @@ def runtime_config(config, setup, server_name, identity, installer_id, conversat
             "group_sessions_per_user": False,
         },
     }
+    configure_reply_only(config)
 
 
 async def configure(path, skip_login=False):

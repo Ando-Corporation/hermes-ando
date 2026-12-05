@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -5,6 +6,8 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+
+from hermes_test_support import load_hermes_source
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -14,8 +17,49 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     "Set HERMES_SOURCE for actual Hermes OAuth/MCP tests",
 )
 class OAuthTransportTests(unittest.IsolatedAsyncioTestCase):
+    def test_missing_legacy_support_preserves_identity_with_actionable_failure(self):
+        load_hermes_source()
+        from plugin.protocol import SetupRequired
+        from plugin.transport import _legacy_oauth
+
+        with patch.dict(sys.modules, {"tools.mcp_oauth_manager": None}):
+            with self.assertRaisesRegex(SetupRequired, "keep the existing profile and identity"):
+                with _legacy_oauth("existing-agent", {"url": "https://mcp.ando.so/mcp"}):
+                    self.fail("Missing legacy support must not connect or prompt")
+
+    def test_noninteractive_oauth_errors_still_stop_instead_of_retrying(self):
+        load_hermes_source()
+        from tools.mcp_oauth import HermesTokenStorage, OAuthNonInteractiveError
+        from tools.mcp_oauth_manager import get_manager
+        from plugin.protocol import SetupRequired
+        from plugin.transport import _legacy_oauth
+
+        manager = get_manager()
+        oauth_error = OAuthNonInteractiveError("fixture authorization needed")
+        for failure in [oauth_error, ExceptionGroup("MCP connection", [oauth_error])]:
+            with self.subTest(wrapped=isinstance(failure, ExceptionGroup)):
+                with (
+                    patch.object(HermesTokenStorage, "has_cached_tokens", return_value=True),
+                    patch.object(manager, "get_or_build_provider", return_value=object()),
+                    self.assertRaisesRegex(SetupRequired, "reconnect explicitly"),
+                ):
+                    with _legacy_oauth("fixture-agent", {"url": "https://mcp.ando.so/mcp"}):
+                        raise failure
+
+        # Shutdown cancellation must retain control even if another task
+        # discovered that the legacy credentials need authorization.
+        cancelled = BaseExceptionGroup("shutdown", [asyncio.CancelledError(), oauth_error])
+        with (
+            patch.object(HermesTokenStorage, "has_cached_tokens", return_value=True),
+            patch.object(manager, "get_or_build_provider", return_value=object()),
+            self.assertRaises(BaseExceptionGroup) as caught,
+        ):
+            with _legacy_oauth("fixture-agent", {"url": "https://mcp.ando.so/mcp"}):
+                raise cancelled
+        self.assertIs(caught.exception, cancelled)
+
     async def test_expired_hermes_token_refreshes_before_mcp_and_ticket_requests(self):
-        sys.path.insert(0, os.environ["HERMES_SOURCE"])
+        load_hermes_source()
         from mcp.shared.auth import (
             OAuthClientInformationFull,
             OAuthMetadata,
