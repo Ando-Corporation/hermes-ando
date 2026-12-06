@@ -20,6 +20,7 @@ from .protocol import (
     SetupRequired,
     lock_acquired,
     message_reference,
+    release_scoped_lock,
     verify_identity,
     verify_workspace_info,
 )
@@ -120,14 +121,14 @@ def configured_identity(config):
 
 
 async def connect(args, home, config, save_config):
-    import httpx
-
     preflight(config)
     path = home / "ando" / "connection.json"
     previous = read_connection(path) if path.exists() else None
     pending = path.with_name("connection-pending.json")
     importing = False
     if args.invite_stdin:
+        import httpx
+
         if configured_identity(config) and previous is None:
             raise SetupRequired(
                 "This profile has an existing OAuth receiver. Stop it and use that agent's reconnect response; never redeem a new-agent invitation"
@@ -214,6 +215,9 @@ async def connect(args, home, config, save_config):
             "group_sessions_per_user": False,
         },
     }
+    from .display import configure_reply_only
+
+    configure_reply_only(config)
     save_config(config)
     print(
         "Ando identity verified. Start or restart the existing Hermes gateway. Receiving is not yet verified."
@@ -239,10 +243,14 @@ HELLO_TIMEOUT_SECONDS = 15
 
 async def receiving_test(args, config, connection, *, socket_connect=None):
     """Read-only: claims nothing, acknowledges nothing, saves no cursor."""
-    from gateway.status import acquire_scoped_lock, release_scoped_lock
+    from gateway.status import acquire_scoped_lock
     from utils import is_truthy_value
 
-    from .inbox import SUPPORTED_RECOVERY_TOOLS
+    from .inbox import (
+    SUPPORTED_RECOVERY_TOOLS,
+    is_reaction_notice,
+    is_read_inbox_item,
+)
     from .transport import websocket_connect
     from .protocol import PROTOCOL
 
@@ -255,7 +263,10 @@ async def receiving_test(args, config, connection, *, socket_connect=None):
 
     try:
         preflight(config)
-        report(True, "Plugin enabled and its dependencies installed")
+        from .display import check_reply_only
+
+        check_reply_only(config)
+        report(True, "Plugin enabled, dependencies installed and reply-only display configured")
     except SetupRequired as exc:
         report(False, str(exc))
     report(
@@ -298,7 +309,13 @@ async def receiving_test(args, config, connection, *, socket_connect=None):
             while True:
                 result = await transport.call("get_agent_inbox", args_)
                 for item in result["items"]:
-                    if item.get("type") in {"mention", "direct_message", "reply"}:
+                    if (
+                        item.get("type") in {"mention", "direct_message", "reply", "notice"}
+                        and not is_read_inbox_item(item)
+                        and not is_reaction_notice(
+                            item, connection["agent_membership_id"]
+                        )
+                    ):
                         waiting += 1
                         tool = (item.get("recovery") or {}).get("tool")
                         unsupported += bool(tool and tool not in SUPPORTED_RECOVERY_TOOLS)
@@ -388,7 +405,7 @@ async def execute(args):
         config = load_config()
         extra = configured_identity(config)
         if args.operation == "connect":
-            from gateway.status import acquire_scoped_lock, release_scoped_lock
+            from gateway.status import acquire_scoped_lock
 
             lock = f"{extra.get('workspace_id')}:{extra.get('membership_id')}"
             if not lock_acquired(acquire_scoped_lock("ando", lock)):
@@ -407,7 +424,7 @@ async def execute(args):
                 "Ando receiving disabled in configuration. Restart the gateway to apply. Identity and recovery state retained."
             )
         elif args.operation == "recover":
-            from gateway.status import acquire_scoped_lock, release_scoped_lock
+            from gateway.status import acquire_scoped_lock
             from .state import DeliveryState
 
             if not extra:
@@ -425,6 +442,8 @@ async def execute(args):
                 )
                 try:
                     state.retry_after_review(args.event_id)
+                except ValueError as exc:
+                    raise SetupRequired(str(exc)) from None
                 finally:
                     state.close()
             finally:
@@ -446,6 +465,9 @@ async def execute(args):
             connection = read_connection(home / "ando" / "connection.json")
             if args.operation == "doctor":
                 preflight(config)
+                from .display import check_reply_only
+
+                check_reply_only(config)
                 transport = AndoTransport(
                     None, connection["agent_membership_id"], connection=connection
                 )

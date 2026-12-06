@@ -19,16 +19,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: NousResearch/hermes-agent
-          ref: 38d3dbce4adbb9074a34214eb330237a129e5904
+          ref: a6d60eda2aa6d0bf59189a79647ca8e35600a141
           path: .hermes-source
       - uses: actions/setup-python@v6
         with:
           python-version: '3.14'
-      - name: Install pinned Hermes runtime and plugin dependencies
-        run: python -m pip install -e .hermes-source mcp==2.0.0 httpx2==2.7.0 httpx==0.28.1 websockets==15.0.1
+      - name: Install focused Hermes compatibility dependencies
+        run: python -m pip install -r ci/compatibility-requirements.txt
       - name: Test against actual Hermes lifecycle APIs
         env:
           HERMES_SOURCE: ${{ github.workspace }}/.hermes-source
+          HERMES_HOME: ${{ runner.temp }}/hermes-profile
         run: python -m unittest discover -s tests -v
       - name: Verify exported file hashes
         run: |

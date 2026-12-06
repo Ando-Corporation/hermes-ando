@@ -93,3 +93,14 @@ class InvitationTests(unittest.IsolatedAsyncioTestCase):
             path.chmod(0o644)
             with self.assertRaises(SetupRequired):
                 read_connection(path)
+
+    def test_read_connection_raises_setup_required_for_missing_or_corrupt_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = Path(directory) / "connection.json"
+            with self.assertRaisesRegex(SetupRequired, "missing"):
+                read_connection(missing)
+            corrupt = Path(directory) / "corrupt.json"
+            corrupt.write_text("{not valid json")
+            corrupt.chmod(0o600)
+            with self.assertRaisesRegex(SetupRequired, "corrupted"):
+                read_connection(corrupt)
