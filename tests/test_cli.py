@@ -49,6 +49,35 @@ class Transport:
         }
 
 
+class ReplyOnlySetupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_connect_overrides_global_progress_without_changing_other_platforms(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = {"display": {
+                "tool_progress": "all", "interim_assistant_messages": True,
+                "platforms": {"telegram": {"tool_progress": "new"},
+                              "ando": {"long_running_notifications": True}},
+            }}
+            saved = []
+            with (
+                patch("plugin.cli.preflight"),
+                patch("plugin.cli.AndoTransport", Transport),
+                patch("sys.stdin", io.StringIO(json.dumps(VALUE))),
+                redirect_stdout(io.StringIO()),
+            ):
+                await connect(
+                    SimpleNamespace(invite_stdin=False, credential_stdin=True, name=None),
+                    Path(directory), config, lambda value: saved.append(copy.deepcopy(value)),
+                )
+            display = saved[0]["display"]
+            self.assertEqual(display["tool_progress"], "all")
+            self.assertTrue(display["interim_assistant_messages"])
+            self.assertEqual(display["platforms"]["telegram"], {"tool_progress": "new"})
+            self.assertEqual(display["platforms"]["ando"], {
+                "tool_progress": "off", "interim_assistant_messages": False,
+                "long_running_notifications": True,
+            })
+
+
 @unittest.skipUnless(
     os.environ.get("HERMES_SOURCE"),
     "Set HERMES_SOURCE for installed CLI dependency checks",
@@ -265,6 +294,9 @@ def message_event(author):
 )
 class ReceivingTestCommand(unittest.IsolatedAsyncioTestCase):
     CONFIG = {
+        "display": {"platforms": {"ando": {
+            "tool_progress": "off", "interim_assistant_messages": False,
+        }}},
         "gateway": {
             "platforms": {
                 "ando": {"enabled": True, "extra": {"credential_mode": "invitation"}}
@@ -289,7 +321,7 @@ class ReceivingTestCommand(unittest.IsolatedAsyncioTestCase):
             patch("plugin.cli.AndoTransport", TestTransport),
             patch("plugin.cli.preflight", lambda config: None),
             patch("gateway.status.acquire_scoped_lock", return_value=lock),
-            patch("gateway.status.release_scoped_lock") as release,
+            patch("plugin.cli.release_scoped_lock") as release,
             patch.dict(os.environ, env or {}, clear=False),
             redirect_stdout(output),
         ):
@@ -330,10 +362,24 @@ class ReceivingTestCommand(unittest.IsolatedAsyncioTestCase):
 
     async def test_counts_waiting_items_on_later_inbox_pages(self):
         TestTransport.inbox = [{"type": "direct_message"}]
-        TestTransport.later_inbox = [{"type": "mention", "recovery": {"tool": "future_tool"}}]
+        TestTransport.later_inbox = [{"type": "notice", "recovery": {"tool": "future_tool"}}]
         output, code, _ = await self.run_test(Socket([{"type": "hello"}]))
         self.assertEqual(code, 1)
         self.assertIn("2 message item(s) waiting, 1 this plugin can't answer", output)
+
+    async def test_excludes_read_items_and_reaction_notices_from_waiting_count(self):
+        TestTransport.inbox = [
+            {"type": "direct_message", "handling_state": "unhandled"},
+            {"type": "notice", "handling_state": "read"},
+            {
+                "event_id": f"inbox_item:{VALUE['agent_membership_id']}:reaction:msg-1",
+                "type": "notice",
+                "handling_state": "unhandled",
+            },
+        ]
+        output, code, _ = await self.run_test(Socket([{"type": "hello"}]))
+        self.assertEqual(code, 0)
+        self.assertIn("1 message item(s) waiting", output)
 
     async def test_reports_an_https_receiver_the_gateway_would_refuse(self):
         TestTransport.receiving_method = "https"
@@ -381,6 +427,54 @@ class LockResult(unittest.TestCase):
         self.assertTrue(lock_acquired(True))
 
 
+class RecoverCommand(unittest.IsolatedAsyncioTestCase):
+    async def test_recover_converts_retry_after_review_value_error_to_setup_required(self):
+        import types
+
+        config = {
+            "gateway": {
+                "platforms": {
+                    "ando": {
+                        "extra": {
+                            "workspace_id": "workspace",
+                            "membership_id": "agent",
+                        }
+                    }
+                }
+            }
+        }
+        hermes_cli = types.ModuleType("hermes_cli")
+        hermes_cli_config = types.ModuleType("hermes_cli.config")
+        hermes_cli_config.load_config = lambda: config
+        hermes_cli_config.save_config = lambda _cfg: None
+        gateway = types.ModuleType("gateway")
+        gateway_status = types.ModuleType("gateway.status")
+        gateway_status.acquire_scoped_lock = lambda *_args: True
+        gateway_status.release_scoped_lock = lambda *_args: None
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            with (
+                patch.dict(
+                    sys.modules,
+                    {
+                        "hermes_cli": hermes_cli,
+                        "hermes_cli.config": hermes_cli_config,
+                        "gateway": gateway,
+                        "gateway.status": gateway_status,
+                    },
+                ),
+                patch("plugin.cli.profile_home", return_value=home),
+                patch("plugin.cli.release_scoped_lock") as release,
+            ):
+                with self.assertRaisesRegex(
+                    SetupRequired, "without a prepared reply"
+                ):
+                    await execute(
+                        SimpleNamespace(operation="recover", event_id="missing-event")
+                    )
+        release.assert_called_once_with("ando", "workspace:agent")
+
+
 @unittest.skipUnless(
     os.environ.get("HERMES_SOURCE"),
     "Set HERMES_SOURCE for installed CLI dependency checks",
@@ -399,7 +493,7 @@ class RecoverScript(unittest.TestCase):
         with (
             patch.object(sys, "argv", argv),
             patch("gateway.status.acquire_scoped_lock", return_value=(False, {"pid": 1})),
-            patch("gateway.status.release_scoped_lock") as release,
+            patch("recover.release_scoped_lock") as release,
             patch("recover.DeliveryState") as state,
             redirect_stdout(io.StringIO()),
             patch("sys.stderr", io.StringIO()) as stderr,

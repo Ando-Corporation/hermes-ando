@@ -36,7 +36,7 @@ jobs:
         with:
           # PRs use a fixed fixture. Releases test their own event commit, so
           # candidate code cannot run in the default branch's cache scope.
-          ref: ${{ github.event_name == 'pull_request' && '64dea83c1b3e9239d8aae9dce06aa2e9319a64fe' || github.sha }}
+          ref: ${{ github.event_name == 'pull_request' && 'bc249ba6e9d2105ccc88d552c0828a97284362ca' || github.sha }}
           persist-credentials: false
           path: candidate
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -48,7 +48,7 @@ jobs:
       - name: Verify provenance and package the exact public commit
         id: package
         env:
-          PUBLIC_COMMIT: ${{ github.event_name == 'pull_request' && '64dea83c1b3e9239d8aae9dce06aa2e9319a64fe' || github.sha }}
+          PUBLIC_COMMIT: ${{ github.event_name == 'pull_request' && 'bc249ba6e9d2105ccc88d552c0828a97284362ca' || github.sha }}
         run: |
           python automation/ci/release.py candidate "$PUBLIC_COMMIT" --output "$RUNNER_TEMP/release" > "$RUNNER_TEMP/metadata.json"
           version=$(jq -r .version "$RUNNER_TEMP/metadata.json")
@@ -66,7 +66,7 @@ jobs:
               hermes plugins install Ando-Corporation/hermes-ando --ref $PUBLIC_COMMIT
               hermes plugins enable ando-platform
 
-          CI validates manifest hashes, packages only allowlisted files, and runs the plugin's real Hermes/MCP contract tests on Hermes v0.21.7 and v0.22.2, Python 3.14, Linux and macOS. It also runs the plugin validator. The focused test environment is not a full provider installation or an installed-profile live pilot. Private Hermes core imports remain a compatibility caution; newer Hermes main is not covered.
+          CI validates manifest hashes, packages only allowlisted files, and runs the plugin's real Hermes/MCP contract tests on Hermes v0.21.7, v0.22.2, and v0.23.6, Python 3.14, Linux and macOS. It also runs the plugin validator. The focused test environment is not a full provider installation or an installed-profile live pilot. Private Hermes core imports remain a compatibility caution; newer Hermes main is not covered.
 
           This release supports standalone text and scheduled chat/thread delivery. Scheduled attachments are unsupported; Hermes may post text before reporting an attachment failure. Active-chat sends report busy and must be retried after the turn finishes.
 
@@ -87,7 +87,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-latest]
-        hermes: [v0.21.7, v0.22.2]
+        hermes: [v0.21.7, v0.22.2, v0.23.6]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -97,7 +97,7 @@ jobs:
           path: automation
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event_name == 'pull_request' && '64dea83c1b3e9239d8aae9dce06aa2e9319a64fe' || github.sha }}
+          ref: ${{ github.event_name == 'pull_request' && 'bc249ba6e9d2105ccc88d552c0828a97284362ca' || github.sha }}
           persist-credentials: false
           path: candidate
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -112,6 +112,13 @@ jobs:
         with:
           repository: NousResearch/hermes-agent
           ref: d923a5eb487a17c0a68801bba9ef0f56c81040a8
+          persist-credentials: false
+          path: hermes
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: matrix.hermes == 'v0.23.6'
+        with:
+          repository: NousResearch/hermes-agent
+          ref: a6d60eda2aa6d0bf59189a79647ca8e35600a141
           persist-credentials: false
           path: hermes
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6

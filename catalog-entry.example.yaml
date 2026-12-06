@@ -5,9 +5,10 @@ sha: REPLACE_WITH_FULL_PUBLIC_RELEASE_COMMIT
 tier: community
 category: platform
 maintainer: Ando-Corporation
-version: "0.2.2"
+version: "0.2.15"
+requires_hermes: "<0.27.0"
 description: Connect a Hermes agent through an existing Ando invitation and receive authorized messages.
-docs_url: https://docs.ando.so/docs/external-agents#hermes
+docs_url: https://docs.ando.so/docs/external-agents/hermes
 platforms: [linux, macos]
 capabilities:
   provides_tools: []

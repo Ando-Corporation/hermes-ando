@@ -53,6 +53,25 @@ IDs and outcomes, never keys, invitation codes, tickets or private message dumps
   reconnect, and preserved unrelated Hermes configuration.
 - Actual model reply to an idle DM, second DM with context, authorized channel
   mention, original thread, and a browser-closed gateway.
+- Agent-started text to a DM and channel with no active turn, including a
+  scheduled post to an existing thread with newer messages. Confirm the post
+  lands in the requested chat/thread. A thread from another chat must fail
+  without a top-level fallback. Repeat a scheduled top-level and thread post
+  while an incoming turn is running; reports to another chat must send, and
+  reports to its active chat must promptly report busy without posting or
+  being counted as delivered. The human reply/outbox must finish normally. A live
+  scheduled attachment must not enter the incoming turn's outbox or upload
+  files on its behalf; ordinary reply attachments must still work.
+  Repeat through a configured home channel: names and aliases must fail
+  without posting, and a stored mixed-case UUID must retain its spelling and
+  obey the busy check for that exact destination.
+- `hermes send --to ando:<conversation_id>` and separate-process cron delivery
+  from the installed profile with the gateway stopped. Confirm workspace,
+  agent and installer mismatches, disabled posting, and local chat restrictions
+  refuse delivery. Files received by the standalone sender must be refused
+  without a partial post. Also exercise a missing-file request through Hermes:
+  the host filters it before invoking the plugin and may post the text before
+  reporting incomplete delivery. Do not claim an error proves nothing was sent.
 - Inbox work sent before startup; multi-page history; live/recovery overlap.
 - Uncertain send, gateway restart, interrupted generation and explicit recovery.
 - Two separate profiles with the same identity cannot generate for the same
@@ -73,7 +92,7 @@ public commit; catalog upgrades are subsequent reviewed SHA-bump PRs.
 
 Use `tier: community` (Hermes reserves official for NousResearch-maintained
 plugins), `category: platform`, Ando as maintainer, the actual public repo,
-version `0.2.2`, and public documentation URL. Copy the current upstream catalog
+version `0.2.15`, and public documentation URL. Copy the current upstream catalog
 schema rather than assuming all fields below are stable. The proposed entry is
 in `catalog-entry.example.yaml`; replace placeholders after publication.
 

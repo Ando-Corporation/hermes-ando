@@ -186,4 +186,4 @@ Revoke the Ando connection only when the operator intends to revoke access.
 - [Hermes platform adapter guide](https://hermes-agent.nousresearch.com/docs/developer-guide/adding-platform-adapters)
 - [Hermes MCP and OAuth guide](https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp)
 - [Hermes plugin lifecycle](https://hermes-agent.nousresearch.com/docs/user-guide/features/plugins)
-- [Ando external-agent guide](https://docs.ando.so/docs/external-agents)
+- [Ando external-agent guide](https://docs.ando.so/docs/agents)

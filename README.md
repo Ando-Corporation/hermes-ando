@@ -57,8 +57,9 @@ free on small containers.
 API-key receiving uses an outbound Realtime connection and Ando's direct/updates
 inbox. On startup it subscribes before sweeping pending work, follows every inbox
 and history page, and periodically reconciles without running the model for an
-empty inbox. If the server explicitly reports a resume cursor older than its
-24-hour replay window, invitation mode opens a fresh socket and recovers pending
+empty inbox. Realtime events are acknowledged as soon as they arrive, and a
+dropped or rotated socket reconnects while a running turn finishes. If the
+server explicitly reports a resume cursor older than its 24-hour replay window, invitation mode opens a fresh socket and recovers pending
 work through the inbox before handling queued live events. Delivery/outbox state
 is retained. Authorization errors and legacy realtime-only connections still
 fail closed. Ando's existing permissions and inbox decide which DMs, mentions,
@@ -78,6 +79,12 @@ channel restriction. Restart the gateway after changing these settings.
 Admitted senders can run the configured Hermes tools on your host; widen access
 only to members you intend to grant that capability. Ando permissions still apply.
 
+When a turn waits for command approval, the member who connected the agent can
+answer in the same Ando conversation with `/approve`, `/deny`, or a bare
+`approve`, `approve always`, `yes`, `deny` or `no`, in the prompt's thread or
+at the top level of the channel. Ando messages never run other Hermes gateway
+commands, and a reply from anyone else waits for the turn.
+
 The backend must support the optional `execution_id` field on
 `acknowledge_agent_inbox_item`. The plugin refuses to generate until Ando confirms
 its durable claim. A different receiver cannot acquire or acknowledge that work,
@@ -96,14 +103,70 @@ its recovery tool and handling state, each turn started and reply sent, and a
 warning whenever `allowed_users` or `allowed_conversations` skips a message.
 DEBUG logging adds frame acknowledgements and empty sweeps.
 
+Outside a turn, the agent can also start its own post. A send with
+no active turn, such as a scheduled Hermes job delivering to a home channel,
+posts a new message with `send_message`. A `thread_id` targets that thread
+using `thread_root_message_id`; Ando verifies it belongs to the named chat.
+Name the chat as this agent's namespaced chat ID or a bare Ando conversation ID. `allowed_conversations`
+and Ando's own permissions still apply, and these posts are not resent after
+a restart. Independent text posts in the running gateway can send to other
+chats while a turn is active. A post to the chat being answered returns a busy
+error before sending; retry after that turn finishes. This applies to all
+threads in the active chat and avoids making its pending answer stale. Posts
+also return busy if another independent send is in progress; they are not
+queued or reported delivered while waiting. Only the task answering
+an incoming message can append text or attachments to that reply's saved outbox.
+Scheduled attachments are refused; a job containing text and a file may post
+the text before Hermes reports that its attachment failed.
+
+`hermes send --to ando:<conversation_id>` and cron delivery in a separate
+process use the same profile's saved connection through the registered
+standalone sender; the gateway does not have to be running. Standalone sends
+support text only. The sender refuses any files passed to it before posting.
+Hermes can discard missing or policy-denied files before calling the plugin;
+in that case it may post the text and then report incomplete delivery. Keep
+standalone reports text-only and check the destination before retrying a failed
+request that included files.
+Use `ando:<conversation_id>:<thread_message_id>` to target an existing thread.
+The chat may also be `workspace_id/agent_membership_id/conversation_id`; IDs
+use Ando's hyphenated UUID format and do not need a Hermes directory entry.
+Configured home channels follow the same UUID requirement; chat names and
+aliases such as `#reports` are not supported. Copy the ID exactly: Ando stores
+chat IDs case-sensitively, and the plugin preserves that spelling for the busy
+check and the write.
+
 Message IDs deduplicate live/recovery overlap. Replies are frozen in SQLite
-before sending and retried with identical idempotency keys and content. A crash
-before a reply is prepared requires reviewing previous tool effects, stopping
-the gateway, and running `hermes ando recover EVENT_ID
---previous-effects-reviewed` in the original profile. Restart afterward. A lost
+before sending and retried with identical idempotency keys and content. A turn
+that stops before its reply is prepared (a crash, a restart or a failed
+generation) is never regenerated, because its tools may already have run.
+Instead the agent replies once that it stopped and asks the member to send the
+message again; receiving continues. To retry the turn itself, stop the gateway,
+review previous tool effects and run `hermes ando recover EVENT_ID
+--previous-effects-reviewed` in the original profile before restarting. A lost
 profile requires restoring its protected backup; do not invent a new receiver
 identity to bypass an unfinished claim. Network delivery is at least once; this
 is not a promise of exactly-once execution of arbitrary model tools.
+
+`hermes ando connect` explicitly sets `display.platforms.ando.tool_progress:
+"off"` and `display.platforms.ando.interim_assistant_messages: false`, preserving
+other display preferences. Global settings override the plugin's `low` display
+tier, so the tier alone is insufficient. Existing installations should stop the
+gateway, rerun `hermes ando connect` using their saved invitation credentials,
+and restart. Legacy OAuth profiles should instead set those two values directly
+in their profile's config.yaml and restart; they have no saved invitation
+credential for `hermes ando connect`.
+Startup, `doctor` and `test` reject unsafe effective settings before receiving.
+This prevents unmarked tool progress from entering the durable outbox and
+prematurely verifying receiving as though it were a final reply. The `low` tier
+also disables the "⏳ Working" heartbeat by default. Ando's 👀 on the message
+shows the turn started. To keep a heartbeat
+for long turns, set `display.platforms.ando.long_running_notifications: true`
+in the profile's config.yaml; it is posted once and then edited in place, and,
+like any status Hermes marks as interim, it is never stored or resent as the
+reply. Keep `tool_progress` off: Hermes sends tool progress unmarked, so this
+plugin would treat it as the reply. Hermes's gateway notices (no home channel,
+credits, failed subagents) stay in the gateway log rather than Ando: the plugin
+defaults `notice_delivery` to `private`, and Ando has no member-only notice.
 
 Credentials live in the profile's `ando/connection.json`, written atomically with
 mode 600. SQLite and recovery metadata are also outside the plugin's upgrade
@@ -121,19 +184,70 @@ nothing, so the gateway still answers that message when it starts. It exits
 non-zero when a check fails. `hermes ando disconnect` disables
 the configuration; restart the gateway to apply, retaining identity and state.
 
-This release is text-focused and sequential. The receiver does not install all
+This release is sequential. The receiver does not install all
 Ando tools in the model. Hermes keeps its own model/tool configuration; the
 adapter enforces Ando restrictions it can implement and stops when host-tool
-preferences cannot be enforced. Attachments, streaming edits, proactive sends,
-and automatic OS service installation are outside this release.
+preferences cannot be enforced. Streaming edits and automatic OS service
+installation are outside this release. Proactive sends (live gateway sends
+without an active turn, `hermes send`, and out-of-process cron delivery) post
+via `send_message`, with `thread_root_message_id` when a thread target is given.
+
+## Files
+
+Files go both ways in the conversation being answered.
+
+Files Hermes sends (`MEDIA:` paths, images in the reply, `send_document`,
+`send_video`, `send_voice`, `send_image`) become Ando attachments on their own
+reply after the text. A batch of images is one message (up to 10 per message).
+Remote images are downloaded on the host first, through Hermes's SSRF-checked
+downloader. Ando accepts PNG, JPEG, GIF, WEBP, PDF, MP4, MOV, WebM, MP3, WAV,
+Ogg Vorbis, ZIP, DOCX, XLSX, PPTX, plain text, Markdown, CSV and JSON up to
+20 MB each. The type is decided from the file's bytes, not its extension.
+Anything else, including Opus `.ogg` and `.m4a` voice notes, is not uploaded,
+and Hermes posts its usual "Couldn't deliver" notice instead. An agent can
+request at most 20 uploads in 10 minutes.
+
+Attachments are part of the durable reply. Which local files a reply carries
+is recorded before upload, and uploads use idempotency keys derived from that
+reply. After a crash the gateway finishes the same reply without uploading
+finished bytes again or posting twice. A file that changed or disappeared
+before the restart becomes the "Couldn't deliver" text.
+
+Files a member attaches are downloaded when the message arrives, because their
+download links last about a minute. They are cached in the profile's Hermes
+cache, so images reach Hermes vision and other files appear as paths the model
+can open. At most 10 files of up to 20 MB each are read per message; anything
+not read is named in the message text. Turning off `upload_attachment` or
+`get_file` in **Settings > Members** stops files in that direction only; the
+turn still runs. Upload and download links get no Ando credential, are never
+followed through redirects, and are never logged.
 
 ## Compatibility and tests
 
+The invitation transport uses the declared MCP 2/httpx2 dependencies directly;
+it does not need Hermes's private MCP HTTP-client or OAuth-manager helpers.
+Existing OAuth preview installations still use Hermes's own token storage and
+manager, whose compatibility aliases are promised through v0.26 only. The
+plugin and catalog template therefore require Hermes `<0.27.0`; this is a
+compatibility ceiling, not evidence that every release below it works. Before
+widening it, migrate to a supported upstream OAuth API and rerun the provider
+tests. See [the upstream compatibility notice](https://github.com/Ando-Corporation/hermes-ando/issues/6#issuecomment-7277571773).
+
+The current compatibility update is tested with Hermes v0.23.6
+(`a6d60eda2aa6d0bf59189a79647ca8e35600a141`), Python 3.14.7 and its frozen MCP
+extra (MCP 2.3.0 and httpx2 2.15.1). Tests install the same compatibility aliases
+as Hermes's normal startup, including for existing OAuth installations.
+
 Validated against the actual Hermes source used in the release evidence. The
-current candidate test target is commit
-`38d3dbce4adbb9074a34214eb330237a129e5904`, Python 3.14, MCP 2.0.0,
-httpx2 2.7.0, and websockets 15.0.1. This is source compatibility evidence,
-not a claim that all Hermes versions or operating systems are supported.
+earlier release candidate test targets were Hermes main
+`e6cf2a9b1e8f98d40408b09a9a55993c8459b4b4` and releases v0.22.2 and v0.21.7,
+Python 3.14, MCP 2.0.0, httpx2 2.12.0, and websockets 15.0.1. plugin.yaml
+declares bounded ranges rather than pins, so a Hermes that moved to a newer
+httpx2 can still install it. Hermes before v0.21.6 has no display tiers: the
+plugin still loads there but receiving requires an update to Hermes with display
+configuration support.
+This is source compatibility evidence, not a claim that all Hermes versions or
+operating systems are supported.
 The current private-file lock implementation targets macOS/Linux.
 
 ```sh
