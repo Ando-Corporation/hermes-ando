@@ -66,7 +66,7 @@ jobs:
               hermes plugins install Ando-Corporation/hermes-ando --ref $PUBLIC_COMMIT
               hermes plugins enable ando-platform
 
-          CI validates manifest hashes, packages only allowlisted files, and runs the plugin's real Hermes/MCP contract tests on Hermes v0.21.7, v0.22.2, and v0.23.6, Python 3.14, Linux and macOS. It also runs the plugin validator. The focused test environment is not a full provider installation or an installed-profile live pilot. Private Hermes core imports remain a compatibility caution; newer Hermes main is not covered.
+          CI validates manifest hashes, packages only allowlisted files, and runs the plugin's real Hermes/MCP contract tests on Hermes v0.21.7, v0.22.2, v0.23.6, and v1.0.0, Python 3.14, Linux and macOS. It also runs the plugin validator. The focused test environment is not a full provider installation or an installed-profile live pilot. Private Hermes core imports remain a compatibility caution; newer Hermes main is not covered.
 
           This release supports standalone text and scheduled chat/thread delivery. Scheduled attachments are unsupported; Hermes may post text before reporting an attachment failure. Active-chat sends report busy and must be retried after the turn finishes.
 
@@ -87,7 +87,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-latest]
-        hermes: [v0.21.7, v0.22.2, v0.23.6]
+        hermes: [v0.21.7, v0.22.2, v0.23.6, v1.0.0]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -119,6 +119,13 @@ jobs:
         with:
           repository: NousResearch/hermes-agent
           ref: a6d60eda2aa6d0bf59189a79647ca8e35600a141
+          persist-credentials: false
+          path: hermes
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: matrix.hermes == 'v1.0.0'
+        with:
+          repository: NousResearch/hermes-agent
+          ref: 2e0157dd930767521e3f9ed1a7f61a7b59a0576d
           persist-credentials: false
           path: hermes
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6

@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 # What every connection names itself on MCP initialize; Ando compares it with
 # the published release to tell the installer when to update (plugin.yaml).
-CLIENT_INFO = {"name": "Ando Hermes", "version": "0.2.15"}
+CLIENT_INFO = {"name": "Ando Hermes", "version": "0.2.16"}
 
 # Realtime wakes the agent for its DMs and mentions, and every new socket
 # (at least every 15 minutes) sweeps the inbox, so this reconcile only catches
@@ -144,16 +144,16 @@ def configured_server(name):
 
 @contextlib.contextmanager
 def _legacy_oauth(server_name, config):
-    # Hermes has no public OAuth-manager API yet. Keep its compatibility imports
-    # and token ownership confined to existing OAuth preview installations.
+    # Keep Hermes's token ownership confined to existing OAuth preview installs.
     try:
-        from tools.mcp_oauth import (
-            HermesTokenStorage,
-            OAuthNonInteractiveError,
-            suppress_interactive_oauth,
-        )
-        from tools.mcp_oauth_manager import get_manager
-        from tools.mcp_tool import sdk_httpx
+        from .oauth import oauth_modules
+        import httpx2 as httpx
+
+        storage, flows, coordinator = oauth_modules()
+        HermesTokenStorage = storage.HermesTokenStorage
+        OAuthNonInteractiveError = flows.OAuthNonInteractiveError
+        suppress_interactive_oauth = flows.suppress_interactive_oauth
+        get_manager = coordinator.get_manager
     except ImportError as exc:
         raise SetupRequired(
             "This OAuth preview installation needs compatible Hermes MCP support; "
@@ -174,7 +174,7 @@ def _legacy_oauth(server_name, config):
                 raise SetupRequired(
                     "Hermes MCP OAuth support is unavailable; install its MCP extra"
                 )
-            yield provider, sdk_httpx()
+            yield provider, httpx
     except (OAuthNonInteractiveError, ExceptionGroup) as exc:
         if (
             isinstance(exc, ExceptionGroup)

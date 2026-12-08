@@ -87,7 +87,7 @@ class HermesContractTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.get_running_loop().shutdown_default_executor()
         self.tmp.cleanup()
 
-    def test_manifest_stops_before_legacy_aliases_can_be_removed(self):
+    def test_manifest_accepts_verified_hosts_and_gates_the_next_minor(self):
         from hermes_cli.plugins_manifest import parse_manifest_file, requires_hermes_error
 
         plugin_dir = Path(__file__).resolve().parents[1] / "plugin"
@@ -95,7 +95,7 @@ class HermesContractTests(unittest.IsolatedAsyncioTestCase):
             plugin_dir / "plugin.yaml", plugin_dir, "fixture", "fixture"
         )
         self.assertIsNotNone(manifest)
-        for version, allowed in [("0.23.6", True), ("0.26.9", True), ("0.27.0", False)]:
+        for version, allowed in [("0.23.6", True), ("1.0.0", True), ("1.1.0", False)]:
             with self.subTest(version=version), patch(
                 "hermes_cli.plugins_manifest.running_hermes_version", return_value=version
             ):
