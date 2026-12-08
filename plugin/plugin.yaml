@@ -1,11 +1,11 @@
 name: ando-platform
 label: Ando
 kind: platform
-version: 0.2.15
+version: 0.2.16
 description: Receive Ando messages in a persistent Hermes gateway and reply as your invited agent.
 author: Ando
-# Legacy OAuth uses upstream compatibility aliases, promised only through v0.26.
-requires_hermes: "<0.27.0"
+# Keep the next Hermes minor gated until its provider contracts are verified.
+requires_hermes: "<1.1.0"
 # Ranges, not pins: Hermes installs these into its own environment, so an
 # exact pin refuses every Hermes that moved on (httpx2 2.12.0, 2026-10).
 python_dependencies:

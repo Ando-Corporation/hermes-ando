@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -22,15 +23,19 @@ class OAuthTransportTests(unittest.IsolatedAsyncioTestCase):
         from plugin.protocol import SetupRequired
         from plugin.transport import _legacy_oauth
 
-        with patch.dict(sys.modules, {"tools.mcp_oauth_manager": None}):
+        with patch("plugin.oauth.oauth_modules", side_effect=ImportError("missing Hermes OAuth")):
             with self.assertRaisesRegex(SetupRequired, "keep the existing profile and identity"):
                 with _legacy_oauth("existing-agent", {"url": "https://mcp.ando.so/mcp"}):
                     self.fail("Missing legacy support must not connect or prompt")
 
     def test_noninteractive_oauth_errors_still_stop_instead_of_retrying(self):
         load_hermes_source()
-        from tools.mcp_oauth import HermesTokenStorage, OAuthNonInteractiveError
-        from tools.mcp_oauth_manager import get_manager
+        from plugin.oauth import oauth_modules
+
+        storage, flows, coordinator = oauth_modules()
+        HermesTokenStorage = storage.HermesTokenStorage
+        OAuthNonInteractiveError = flows.OAuthNonInteractiveError
+        get_manager = coordinator.get_manager
         from plugin.protocol import SetupRequired
         from plugin.transport import _legacy_oauth
 
@@ -65,12 +70,14 @@ class OAuthTransportTests(unittest.IsolatedAsyncioTestCase):
             OAuthMetadata,
             OAuthToken,
         )
-        from tools.mcp_oauth import HermesTokenStorage
-        from tools.mcp_oauth_manager import reset_manager_for_tests
-        from tools.mcp_tool import sdk_httpx
+        from plugin.oauth import oauth_modules
+        import httpx2 as httpx
+
+        storage_module, _, coordinator = oauth_modules()
+        HermesTokenStorage = storage_module.HermesTokenStorage
+        reset_manager_for_tests = coordinator.reset_manager_for_tests
         from plugin.transport import AndoTransport
 
-        httpx = sdk_httpx()
         requests = []
         scoped_url = "https://mcp.ando.so/mcp/pair/test-only-issuance"
 
@@ -186,6 +193,10 @@ class OAuthTransportTests(unittest.IsolatedAsyncioTestCase):
                 return real_client(**kwargs, transport=httpx.MockTransport(handle))
 
             with (
+                # Canonical Hermes APIs must work even after legacy aliases disappear.
+                patch.dict(sys.modules, {name: None for name in (
+                    "tools.mcp_oauth", "tools.mcp_oauth_manager", "tools.mcp_tool",
+                )}) if storage_module.__name__ == "tools.mcp.auth.storage" else nullcontext(),
                 patch("plugin.transport.configured_server", return_value=server),
                 patch.object(httpx, "AsyncClient", side_effect=client),
             ):

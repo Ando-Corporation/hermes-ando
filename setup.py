@@ -144,7 +144,10 @@ def runtime_config(config, setup, server_name, identity, installer_id, conversat
 async def configure(path, skip_login=False):
     from hermes_cli.config import load_config, save_config
     from hermes_constants import get_hermes_home
-    from tools.mcp_oauth import HermesTokenStorage
+    from plugin.oauth import oauth_modules
+
+    storage, _, _ = oauth_modules()
+    HermesTokenStorage = storage.HermesTokenStorage
 
     setup = read_setup(path)
     config = load_config()

@@ -226,17 +226,20 @@ followed through redirects, and are never logged.
 
 The invitation transport uses the declared MCP 2/httpx2 dependencies directly;
 it does not need Hermes's private MCP HTTP-client or OAuth-manager helpers.
-Existing OAuth preview installations still use Hermes's own token storage and
-manager, whose compatibility aliases are promised through v0.26 only. The
-plugin and catalog template therefore require Hermes `<0.27.0`; this is a
-compatibility ceiling, not evidence that every release below it works. Before
-widening it, migrate to a supported upstream OAuth API and rerun the provider
-tests. See [the upstream compatibility notice](https://github.com/Ando-Corporation/hermes-ando/issues/6#issuecomment-7277571773).
+Existing OAuth preview installations keep Hermes's own token storage and
+manager. They import the current `tools.mcp.auth` owners directly, falling back
+to the old module paths only on releases before that package existed. MCP 2 uses
+the declared httpx2 client directly, without Hermes's private HTTP-client helper.
+No credentials or profile state are migrated.
 
-The current compatibility update is tested with Hermes v0.23.6
-(`a6d60eda2aa6d0bf59189a79647ca8e35600a141`), Python 3.14.7 and its frozen MCP
-extra (MCP 2.3.0 and httpx2 2.15.1). Tests install the same compatibility aliases
-as Hermes's normal startup, including for existing OAuth installations.
+The plugin and catalog template require Hermes `<1.1.0`. The next minor remains
+gated until its provider contracts pass; this ceiling does not claim every older
+release was tested. The provider suite covers Hermes v1.0.0
+(`2e0157dd930767521e3f9ed1a7f61a7b59a0576d`) and v0.23.6
+(`a6d60eda2aa6d0bf59189a79647ca8e35600a141`) on Python 3.14, including legacy
+OAuth refresh with the retired import aliases disabled. Tests use Hermes's normal startup aliases for
+its remaining gateway/CLI imports. These internal host interfaces still require
+verification on future releases.
 
 Validated against the actual Hermes source used in the release evidence. The
 earlier release candidate test targets were Hermes main

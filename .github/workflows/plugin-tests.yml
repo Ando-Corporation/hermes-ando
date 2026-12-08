@@ -12,6 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
+        hermes: [a6d60eda2aa6d0bf59189a79647ca8e35600a141, 2e0157dd930767521e3f9ed1a7f61a7b59a0576d]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -19,7 +20,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: NousResearch/hermes-agent
-          ref: a6d60eda2aa6d0bf59189a79647ca8e35600a141
+          ref: ${{ matrix.hermes }}
           path: .hermes-source
       - uses: actions/setup-python@v6
         with:
@@ -30,7 +31,14 @@ jobs:
         env:
           HERMES_SOURCE: ${{ github.workspace }}/.hermes-source
           HERMES_HOME: ${{ runner.temp }}/hermes-profile
-        run: python -m unittest discover -s tests -v
+        run: |
+          python - <<'PYTEST'
+          import sys, unittest
+          suite = unittest.defaultTestLoader.discover('tests')
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.skipped or result.testsRun == 0:
+              sys.exit(1)
+          PYTEST
       - name: Verify exported file hashes
         run: |
           python - <<'PY'
