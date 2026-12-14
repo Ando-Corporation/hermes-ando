@@ -11,7 +11,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from hermes_test_support import load_hermes_source
 
@@ -276,9 +276,29 @@ class HermesContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(name == "reply_to_message" for name, _ in self.transport.calls))
 
     async def test_silent_no_reply_completes_through_real_hermes_lifecycle(self):
+        from gateway.config import GatewayConfig
+        from gateway.response_filters import is_intentional_silence_agent_result, silence_allowed
+        from gateway.session import AsyncSessionStore, SessionStore
+        from plugin.protocol import SILENT_REPLY_TOKEN
+
+        config = GatewayConfig(platforms={self.adapter.platform: self.adapter.config})
+        store = AsyncSessionStore(SessionStore(Path(self.tmp.name) / "sessions", config))
+        self.adapter.gateway_runner = SimpleNamespace(async_session_store=store)
+
         async def handler(incoming):
-            self.assertIn("NO_REPLY", incoming.channel_prompt or "")
-            return "NO_REPLY"
+            self.assertIn(f"exactly {SILENT_REPLY_TOKEN} ", incoming.channel_prompt)
+            # The real gateway saves the marker but suppresses it before
+            # voice synthesis and sends the adapter an empty response.
+            self.assertTrue(is_intentional_silence_agent_result({}, SILENT_REPLY_TOKEN))
+            self.assertTrue(silence_allowed(None, incoming.reply_expected))
+            session = await store.get_or_create_session(incoming.source)
+            await store.append_to_transcript(session.session_id, {
+                "role": "user", "message_id": incoming.message_id, "content": incoming.text,
+            })
+            await store.append_to_transcript(session.session_id, {
+                "role": "assistant", "content": SILENT_REPLY_TOKEN,
+            })
+            return ""
 
         self.adapter.set_message_handler(handler)
         await asyncio.wait_for(self.adapter._delivery.handle(event()), 5)
@@ -298,6 +318,79 @@ class HermesContractTests(unittest.IsolatedAsyncioTestCase):
                 for name, _ in self.transport.calls
             )
         )
+
+    async def test_original_silence_cannot_confirm_an_empty_summary_followup(self):
+        from gateway.platforms.base import _reply_anchor_for_event
+
+        rows = []
+        store = SimpleNamespace(
+            lookup_by_session_key=AsyncMock(return_value=SimpleNamespace(session_id="session")),
+            load_transcript=AsyncMock(return_value=rows),
+        )
+        self.adapter.gateway_runner = SimpleNamespace(async_session_store=store)
+
+        async def handler(incoming):
+            self.assertEqual(_reply_anchor_for_event(incoming), "message-1")
+            if not rows:
+                rows.extend([
+                    {"role": "user", "message_id": incoming.message_id},
+                    {"role": "assistant", "content": "NO_REPLY"},
+                ])
+            return ""
+
+        self.adapter.set_message_handler(handler)
+        delivery = self.adapter._delivery
+        await asyncio.wait_for(delivery.handle(event()), 5)
+        self.assertTrue(self.state.completed("event-1"))
+        with self.assertRaisesRegex(RuntimeError, "without a confirmed"):
+            await asyncio.wait_for(delivery.handle(
+                event(), event_key="call-summary:ready", preface="The summary is ready."
+            ), 5)
+        self.assertFalse(self.state.completed("call-summary:ready"))
+
+    async def test_voice_input_never_speaks_a_silent_reply(self):
+        from plugin.protocol import SILENT_REPLY_TOKEN
+
+        self.adapter.set_message_handler(AsyncMock(side_effect=[SILENT_REPLY_TOKEN, "Real answer"]))
+        with (
+            patch.object(self.adapter, "_cache_attachments", return_value=(["note.wav"], ["audio/wav"], [])),
+            patch.object(self.adapter, "_should_auto_tts_for_chat", return_value=True),
+            patch.object(self.adapter, "_synthesize_auto_tts", return_value=([], None)) as speak,
+        ):
+            await asyncio.wait_for(self.adapter._delivery.handle(event()), 5)
+            speak.assert_not_awaited()
+            self.assertTrue(self.state.completed("event-1"))
+            self.assertEqual(self.state.replies("event-1"), [])
+            await asyncio.wait_for(self.adapter._delivery.handle(event("e2", "m2")), 5)
+            speak.assert_awaited_once()
+            self.assertEqual(speak.await_args.args[0], "Real answer")
+
+    async def test_only_ando_retries_a_failed_reply(self):
+        from gateway import delivery_ledger
+
+        async def handler(incoming):
+            return "An **answer**"
+
+        self.adapter.set_message_handler(handler)
+        self.transport.fail_send = True
+        with (
+            patch.object(delivery_ledger, "ledger_enabled", return_value=True),
+            patch.object(delivery_ledger, "record_obligation") as record,
+            patch.object(self.adapter, "_send_plain_fallback", wraps=self.adapter._send_plain_fallback) as fallback,
+            self.assertRaisesRegex(RuntimeError, "did not complete"),
+        ):
+            await asyncio.wait_for(self.adapter._delivery.handle(event()), 5)
+        record.assert_not_called()
+        fallback.assert_not_called()
+        self.assertFalse(self.state.completed("event-1"))
+        self.transport.fail_send = False
+        await self.adapter._delivery.handle(event())
+        writes = [(name, args) for name, args in self.transport.calls
+                  if name in {"reply_to_message", "send_message"}]
+        self.assertEqual(len(writes), 2)
+        self.assertEqual(writes[0], writes[1])
+        self.assertEqual(writes[0][0], "reply_to_message")
+        self.assertTrue(self.state.completed("event-1"))
 
     async def test_followups_share_session_and_other_threads_stay_isolated(self):
         keys = []

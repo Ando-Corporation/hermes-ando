@@ -135,9 +135,15 @@ aliases such as `#reports` are not supported. Copy the ID exactly: Ando stores
 chat IDs case-sensitively, and the plugin preserves that spelling for the busy
 check and the write.
 
-Message IDs deduplicate live/recovery overlap. Replies are frozen in SQLite
-before sending and retried with identical idempotency keys and content. A turn
-that stops before its reply is prepared (a crash, a restart or a failed
+Message IDs deduplicate live/recovery overlap. For an incoming turn, the plugin
+freezes the reply in SQLite before sending. Only the plugin retries it, with
+the same reply target, idempotency key and content. If Ando holds a reply
+because the thread moved on, the plugin retires that reply and any remaining
+parts. New inbox items can then proceed. When the agent chooses to say nothing,
+Hermes suppresses `NO_REPLY` before delivery. The plugin checks that the saved
+answer belongs to this message before marking the turn complete.
+
+A turn that stops before its reply is prepared (a crash, a restart or a failed
 generation) is never regenerated, because its tools may already have run.
 Instead the agent replies once that it stopped and asks the member to send the
 message again; receiving continues. To retry the turn itself, stop the gateway,
@@ -234,7 +240,8 @@ No credentials or profile state are migrated.
 
 The plugin and catalog template require Hermes `<1.1.0`. The next minor remains
 gated until its provider contracts pass; this ceiling does not claim every older
-release was tested. The provider suite covers Hermes v1.0.0
+release was tested. The provider suite covers Hermes v1.0.2
+(`750c82d8c6ea29fe0d431cd71d4baef86692eb64`), v1.0.0
 (`2e0157dd930767521e3f9ed1a7f61a7b59a0576d`) and v0.23.6
 (`a6d60eda2aa6d0bf59189a79647ca8e35600a141`) on Python 3.14, including legacy
 OAuth refresh with the retired import aliases disabled. Tests use Hermes's normal startup aliases for

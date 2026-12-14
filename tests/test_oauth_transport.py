@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import nullcontext
+import inspect
 import json
 import os
 from pathlib import Path
@@ -178,13 +179,19 @@ class OAuthTransportTests(unittest.IsolatedAsyncioTestCase):
                     token_endpoint_auth_method="none",
                 )
             )
+            # Hermes 1.0.2 requires the server from the protected resource
+            # metadata. This fixture has no discovery document.
+            metadata_args = {"server": None} if "server" in inspect.signature(
+                storage.save_oauth_metadata
+            ).parameters else {}
             storage.save_oauth_metadata(
                 OAuthMetadata(
                     issuer="https://mcp.ando.so",
                     authorization_endpoint="https://mcp.ando.so/oauth/authorize",
                     token_endpoint="https://mcp.ando.so/oauth/token",
                     response_types_supported=["code"],
-                )
+                ),
+                **metadata_args,
             )
             server = {"url": scoped_url, "auth": "oauth", "enabled": False}
             real_client = httpx.AsyncClient

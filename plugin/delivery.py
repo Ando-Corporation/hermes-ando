@@ -19,12 +19,12 @@ _TOOL_REFUSALS = (ToolError, McpError)
 # Refusals a frozen reply meets again on every replay. A held reply stays held
 # because the thread only grows; a missing target or invalid arguments do not
 # change. Internal and access errors can clear, so those replies wait.
-_TERMINAL_REASONS = {"newer_thread_messages"}
+_THREAD_MOVED_ON = "newer_thread_messages"
 _TERMINAL_CODES = {"not_found", "validation_error"}
 
 
 def _never_posts_unchanged(error):
-    return error.reason in _TERMINAL_REASONS or error.code in _TERMINAL_CODES
+    return error.reason == _THREAD_MOVED_ON or error.code in _TERMINAL_CODES
 
 logger = logging.getLogger(__name__)
 
@@ -138,8 +138,10 @@ class MessageDelivery:
         self.status_keys = {}
         # The newest message this turn posted, status or reply part.
         self.last_posted = None
-        # Set when the turn explicitly chooses to end silently (NO_REPLY).
+        # A deliberate silent turn and a reply held by Ando both finish
+        # without a new message ID. Only a hold retires prepared parts.
         self.silent_completed = False
+        self.reply_held = False
 
     async def preferences(self):
         preferences = await self.transport.call(
@@ -389,14 +391,15 @@ class MessageDelivery:
         try:
             await self.dispatch(ref, message, self.disabled_names)
             replies = self.state.replies(ref["event_id"])
-            if any(not reply[3] for reply in replies) or (
-                not replies and not check_back and not self.silent_completed
-            ):
+            unconfirmed = not self.reply_held and any(not reply[3] for reply in replies)
+            if unconfirmed or (not replies and not check_back and not self.silent_completed):
                 raise RuntimeError("Hermes finished without a confirmed Ando reply")
             if self.state.get(seen_key):
                 self.state.set(seen_key, "")
             self.state.complete(ref["event_id"])
-            if replies:
+            if self.reply_held:
+                logger.info("Ando held the reply to message %s because the thread moved on", ref["message_id"])
+            elif replies:
                 logger.info("Ando replied to message %s", ref["message_id"])
             elif self.silent_completed:
                 logger.info(
@@ -414,6 +417,7 @@ class MessageDelivery:
             self.status_keys = {}
             self.last_posted = None
             self.silent_completed = False
+            self.reply_held = False
 
     async def _report_interrupted(self, ref):
         """Report the stopped turn with report_problem, or None to post the notice.
@@ -526,6 +530,8 @@ class MessageDelivery:
             self.end_silently(chat_id)
             return None
         ref, tool, args = self._reply_call(chat_id, content)
+        if self.reply_held:
+            return None
         return await self._send_frozen(ref, tool, args)
 
     def conversation_for(self, chat_id):
@@ -607,6 +613,8 @@ class MessageDelivery:
         if "upload_attachment" in self.disabled_names:
             raise files.AttachmentFailed("Ando file uploads are disabled in Settings > Members")
         ref, tool, args = self._reply_call(chat_id, caption, attachments=True)
+        if self.reply_held:
+            return None
         local = files.local_files(paths)
         self._save_seen_through(ref)
         reply = await files.upload_reply_files(
@@ -626,7 +634,15 @@ class MessageDelivery:
             ref["event_id"], self.ordinal, tool, args
         )
         if message_id is None:
-            result = await self.transport.call(tool, self._past_own_posts(tool, args))
+            try:
+                result = await self.transport.call(tool, self._past_own_posts(tool, args))
+            except ToolError as exc:
+                if exc.reason != _THREAD_MOVED_ON:
+                    raise
+                # Retire this and any later parts just as on replay. Never
+                # confirm unseen messages or invent a sent message ID.
+                self.reply_held = True
+                return None
             message_id = self._message_id(result)
             self.state.sent(ref["event_id"], self.ordinal, message_id)
         self.ordinal += 1

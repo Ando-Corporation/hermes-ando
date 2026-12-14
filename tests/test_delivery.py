@@ -443,25 +443,47 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(finals[1]["seen_through_message_id"], "approval-1")
         self.assertTrue(self.state.completed("event-1"))
 
-    async def test_a_refused_prepared_reply_is_retired_not_replayed_forever(self):
-        # A reply Ando holds because the thread moved on is refused the same
-        # way on every replay. Raising would stop the inbox at this item on
-        # every reconnect, so the replay retires it and later work proceeds.
+    def hold_first_reply(self):
         original = self.transport.call
 
         async def thread_moved_on(name, args):
             if name == "reply_to_message" and args["message_id"] == "message-1":
                 self.transport.calls.append((name, copy.deepcopy(args)))
-                raise ToolError(
-                    "Ando reply_to_message failed; review the connection in Ando",
-                    "conflict",
-                    "newer_thread_messages",
-                )
+                raise ToolError("Held", "conflict", "newer_thread_messages")
             return await original(name, args)
 
         self.transport.call = thread_moved_on
-        with self.assertRaises(ToolError):
+
+    async def test_held_reply_retires_the_remaining_parts_without_reconnecting(self):
+        async def dispatch(ref, message, disabled):
+            chat = delivery.chat_id(ref)
+            await delivery.send(chat, "First part")
+            if ref["message_id"] == "message-1":
+                await delivery.send(chat, "Second part")
+                await delivery.send_files(chat, [("must-not-upload.txt", None)])
+
+        self.hold_first_reply()
+        delivery = self.delivery(dispatch)
+        await delivery.handle(event(thread="root"))
+        self.assertTrue(self.state.completed("event-1"))
+        self.assertIsNone(self.state.replies("event-1")[0][3])
+        await delivery.handle(event(thread="root"))
+        await delivery.handle(event("event-2", "message-2", thread="root"))
+        self.assertEqual(
+            [(name, args.get("message_id")) for name, args in self.transport.calls
+             if name in {"reply_to_message", "send_message", "upload_attachment"}],
+            [("reply_to_message", "message-1"), ("reply_to_message", "message-2")],
+        )
+
+    async def test_a_refused_prepared_reply_is_retired_not_replayed_forever(self):
+        # A reply Ando holds because the thread moved on is refused the same
+        # way on every replay. Raising would stop the inbox at this item on
+        # every reconnect, so the replay retires it and later work proceeds.
+        self.transport.fail_send = True
+        with self.assertRaises(OSError):
             await self.delivery().handle(event(thread="root"))
+        self.transport.fail_send = False
+        self.hold_first_reply()
         self.state.close()
         self.state = DeliveryState(self.path, "workspace", "agent")
         await self.delivery().handle(event(thread="root"))
