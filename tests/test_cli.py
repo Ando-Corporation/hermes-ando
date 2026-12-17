@@ -14,9 +14,10 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from plugin.cli import connect, execute, receiving_test
+from plugin.cli import connect, execute, receiving_test, run
 from plugin.connection import read_connection, private_write
 from plugin.protocol import SetupRequired, lock_acquired
+from plugin.transport import CLIENT_INFO
 from test_invitation import VALUE
 
 
@@ -129,9 +130,49 @@ class CliTests(unittest.IsolatedAsyncioTestCase):
                 read_connection(home / "ando/connection.json")["receiver_id"],
                 stored["receiver_id"],
             )
-            self.assertEqual(config["gateway"]["platforms"]["ando"]["extra"]["allowed_users"],
-                             [VALUE["connected_by_membership_id"]])
+            self.assertEqual(
+                config["gateway"]["platforms"]["ando"]["extra"]["allowed_users"],
+                ["*"],
+            )
             self.assertNotIn(VALUE["api_key"], output.getvalue())
+
+    async def test_reconnect_preserves_saved_or_omitted_allowed_users(self):
+        for configured in ([VALUE["connected_by_membership_id"]], [], ["*"], None):
+            with tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                private_write(home / "ando/connection.json", VALUE)
+                existing_extra = {
+                    "workspace_id": VALUE["workspace_id"],
+                    "membership_id": VALUE["agent_membership_id"],
+                    "installer_id": VALUE["connected_by_membership_id"],
+                }
+                if configured is not None:
+                    existing_extra["allowed_users"] = configured
+                config = {
+                    "gateway": {
+                        "platforms": {
+                            "ando": {
+                                "enabled": True,
+                                "extra": existing_extra,
+                            }
+                        }
+                    }
+                }
+                saved = []
+                with (
+                    patch("plugin.cli.preflight", lambda value: None),
+                    patch("plugin.cli.AndoTransport", Transport),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    await connect(
+                        SimpleNamespace(invite_stdin=False, credential_stdin=False, name=None),
+                        home, config, lambda value: saved.append(copy.deepcopy(value)),
+                    )
+                saved_extra = saved[0]["gateway"]["platforms"]["ando"]["extra"]
+                if configured is None:
+                    self.assertNotIn("allowed_users", saved_extra)
+                else:
+                    self.assertEqual(saved_extra["allowed_users"], configured)
 
     async def test_failed_reconnect_preserves_working_credential(self):
         import json
@@ -310,7 +351,9 @@ class ReceivingTestCommand(unittest.IsolatedAsyncioTestCase):
         TestTransport.later_inbox = []
         TestTransport.receiving_method = None
 
-    async def run_test(self, socket, *, wait=0, lock=(True, None), env=None):
+    async def run_test(
+        self, socket, *, wait=0, lock=(True, None), env=None, home=Path("/nonexistent")
+    ):
         @asynccontextmanager
         async def connect(*args, **kwargs):
             yield socket
@@ -319,6 +362,7 @@ class ReceivingTestCommand(unittest.IsolatedAsyncioTestCase):
         exit_code = 0
         with (
             patch("plugin.cli.AndoTransport", TestTransport),
+            patch("plugin.cli.profile_home", return_value=home),
             patch("plugin.cli.preflight", lambda config: None),
             patch("gateway.status.acquire_scoped_lock", return_value=lock),
             patch("plugin.cli.release_scoped_lock") as release,
@@ -387,13 +431,61 @@ class ReceivingTestCommand(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(code, 1)
         self.assertIn("✗ Ando sends this agent's messages over WebSocket", output)
 
-    async def test_leaves_realtime_to_a_running_gateway(self):
-        socket = Socket([{"type": "hello"}])
-        output, code, release = await self.run_test(socket, lock=(False, {"pid": 1}))
-        self.assertEqual(code, 0)
+    async def run_against_gateway(self, loaded, *, recorded_by=1):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            if loaded:
+                private_write(
+                    home / "ando" / f"{VALUE['agent_membership_id']}.receiver.json",
+                    {"plugin_version": loaded, "pid": recorded_by},
+                )
+            socket = Socket([{"type": "hello"}])
+            output, code, release = await self.run_test(
+                socket, lock=(False, {"pid": 1}), home=home
+            )
         self.assertIn("The gateway is running this receiver", output)
         self.assertEqual(len(socket.frames), 1)
         release.assert_not_called()
+        return output, code
+
+    async def test_leaves_realtime_to_a_running_gateway(self):
+        output, code = await self.run_against_gateway(CLIENT_INFO["version"])
+        self.assertEqual(code, 0)
+        self.assertIn(f"✓ The running gateway loaded plugin {CLIENT_INFO['version']}", output)
+
+    async def test_reports_a_gateway_still_running_the_previous_plugin(self):
+        output, code = await self.run_against_gateway("0.2.17")
+        self.assertEqual(code, 1)
+        self.assertIn(
+            f"✗ The running gateway loaded plugin 0.2.17, not the installed "
+            f"{CLIENT_INFO['version']}; restart the gateway",
+            output,
+        )
+
+    async def test_reports_a_gateway_from_before_version_records(self):
+        output, code = await self.run_against_gateway(None)
+        self.assertEqual(code, 1)
+        self.assertIn("✗ Could not confirm which plugin version the running gateway loaded", output)
+
+    async def test_needs_the_lock_owner_pid_to_confirm_a_version(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            private_write(
+                home / "ando" / f"{VALUE['agent_membership_id']}.receiver.json",
+                {"plugin_version": CLIENT_INFO["version"], "pid": 1},
+            )
+            output, code, _ = await self.run_test(
+                Socket([{"type": "hello"}]), lock=False, home=home
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("✗ Could not confirm which plugin version the running gateway loaded", output)
+
+    async def test_ignores_a_version_recorded_by_an_earlier_gateway(self):
+        output, code = await self.run_against_gateway(
+            CLIENT_INFO["version"], recorded_by=2
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("✗ Could not confirm which plugin version the running gateway loaded", output)
 
     async def test_missing_subscription_confirmation_fails(self):
         with patch("plugin.cli.HELLO_TIMEOUT_SECONDS", 0.01):
@@ -425,6 +517,21 @@ class LockResult(unittest.TestCase):
         self.assertFalse(lock_acquired((False, {"pid": 1})))
         self.assertTrue(lock_acquired((True, None)))
         self.assertTrue(lock_acquired(True))
+
+
+class UnexpectedFailure(unittest.TestCase):
+    def test_names_the_error_class_without_its_message(self):
+        async def fail(args):
+            raise ModuleNotFoundError("No module named 'secret-bearing detail'")
+
+        with (
+            patch("plugin.cli.execute", fail),
+            patch("sys.stderr", io.StringIO()) as stderr,
+        ):
+            with self.assertRaises(SystemExit):
+                run(SimpleNamespace(operation="status"))
+        self.assertIn("could not finish (ModuleNotFoundError)", stderr.getvalue())
+        self.assertNotIn("secret-bearing", stderr.getvalue())
 
 
 class RecoverCommand(unittest.IsolatedAsyncioTestCase):

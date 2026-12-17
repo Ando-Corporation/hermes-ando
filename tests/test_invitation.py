@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -87,6 +88,8 @@ class InvitationTests(unittest.IsolatedAsyncioTestCase):
         ]:
             with self.assertRaises(SetupRequired):
                 invitation_url(url)
+        if os.name == "nt":
+            return  # File modes do not apply; see test_portable.
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "connection.json"
             private_write(path, VALUE)

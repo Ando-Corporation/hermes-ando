@@ -16,6 +16,7 @@ from .connection import (
     redeem_invitation,
     validate_connection,
 )
+from .portable import exclusive_lock
 from .protocol import (
     SetupRequired,
     lock_acquired,
@@ -24,7 +25,8 @@ from .protocol import (
     verify_identity,
     verify_workspace_info,
 )
-from .transport import AndoTransport
+from .state import loaded_receiver_version
+from .transport import CLIENT_INFO, AndoTransport
 
 
 def profile_home():
@@ -35,17 +37,13 @@ def profile_home():
 
 @contextmanager
 def profile_lock(home):
-    import fcntl
-
     directory = home / "ando"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (directory / "setup.lock").open("a") as stream:
-        try:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    with exclusive_lock(directory / "setup.lock") as acquired:
+        if not acquired:
             raise SetupRequired(
                 "Another Ando setup is running in this Hermes profile"
-            ) from None
+            )
         yield
 
 
@@ -200,20 +198,26 @@ async def connect(args, home, config, save_config):
         connection["agent_membership_id"],
     ):
         raise SetupRequired("This Hermes profile already serves another Ando agent")
+    platform_extra = {
+        "credential_mode": "invitation",
+        "workspace_id": connection["workspace_id"],
+        "membership_id": connection["agent_membership_id"],
+        "installer_id": connection["connected_by_membership_id"],
+        "allowed_conversations": extra.get("allowed_conversations", []) if extra else [],
+        "group_sessions_per_user": False,
+    }
+    # New profiles default to ["*"] so Ando decides who reaches the agent.
+    # Reconnects preserve the existing profile's saved list (including
+    # installer-only or empty) and keep omitted allowed_users installer-only.
+    if not extra:
+        platform_extra["allowed_users"] = ["*"]
+    elif "allowed_users" in extra:
+        platform_extra["allowed_users"] = extra["allowed_users"]
     config.setdefault("gateway", {}).setdefault("platforms", {})["ando"] = {
         "enabled": True,
         "typing_indicator": False,
         "gateway_restart_notification": False,
-        "extra": {
-            "credential_mode": "invitation",
-            "workspace_id": connection["workspace_id"],
-            "membership_id": connection["agent_membership_id"],
-            "installer_id": connection["connected_by_membership_id"],
-            "allowed_users": (extra.get("allowed_users", [connection["connected_by_membership_id"]])
-                              if extra else [connection["connected_by_membership_id"]]),
-            "allowed_conversations": extra.get("allowed_conversations", []) if extra else [],
-            "group_sessions_per_user": False,
-        },
+        "extra": platform_extra,
     }
     from .display import configure_reply_only
 
@@ -337,11 +341,34 @@ async def receiving_test(args, config, connection, *, socket_connect=None):
             ),
         )
         key = f"{connection['workspace_id']}:{connection['agent_membership_id']}"
-        if not lock_acquired(acquire_scoped_lock("ando", key)):
+        lock = acquire_scoped_lock("ando", key)
+        if not lock_acquired(lock):
             print(
                 "  The gateway is running this receiver; its log shows each Realtime "
                 "event. Stop the gateway to test Realtime here."
             )
+            owner = lock[1] if isinstance(lock, tuple) else None
+            loaded = loaded_receiver_version(
+                profile_home(),
+                connection["agent_membership_id"],
+                (owner or {}).get("pid"),
+            )
+            installed = CLIENT_INFO["version"]
+            if loaded == installed:
+                report(True, f"The running gateway loaded plugin {installed}")
+            elif loaded:
+                report(
+                    False,
+                    f"The running gateway loaded plugin {loaded}, not the installed "
+                    f"{installed}; restart the gateway to load it",
+                )
+            else:
+                # Releases before 0.2.18 record nothing; a failed write (logged) neither.
+                report(
+                    False,
+                    "Could not confirm which plugin version the running gateway loaded; "
+                    f"if it started before plugin {installed} was installed, restart it",
+                )
             report(not args.wait, "--wait needs the gateway stopped")
         else:
             try:
@@ -500,9 +527,10 @@ def run(args):
     except SetupRequired as exc:
         print(f"Ando setup stopped: {exc}", file=sys.stderr)
         raise SystemExit(1) from None
-    except Exception:
+    except Exception as exc:
+        # The class name only: messages can carry URLs, paths or response text.
         print(
-            "Ando setup could not finish. Credentials, if issued, were retained; retry without redeeming another invitation. Use the existing reconnect flow if the redemption response was lost.",
+            f"Ando setup could not finish ({type(exc).__name__}). Credentials, if issued, were retained; retry without redeeming another invitation. Use the existing reconnect flow if the redemption response was lost.",
             file=sys.stderr,
         )
         raise SystemExit(1) from None

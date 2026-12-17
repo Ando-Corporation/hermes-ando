@@ -1,4 +1,6 @@
+import asyncio
 import importlib
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -163,6 +165,42 @@ class AdapterReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(adapter.fatal_errors), 1)
         self.assertEqual(adapter.fatal_errors[0][0], "setup_required")
         self.assertIn("different agent", adapter.fatal_errors[0][1])
+
+    async def test_connect_records_the_plugin_version_this_gateway_loaded(self):
+        import json
+
+        from plugin.transport import CLIENT_INFO
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            stubs = _stub_hermes_modules(
+                home, acquire_lock=lambda *_args: True, release_lock=lambda *_args: None
+            )
+            with patch.dict(sys.modules, stubs):
+                sys.modules.pop("plugin.adapter", None)
+                adapter_mod = importlib.import_module("plugin.adapter")
+
+                async def ready(self):
+                    self._ready.set_result(True)
+                    await asyncio.Event().wait()
+
+                config = types.SimpleNamespace(
+                    extra={
+                        "credential_mode": "invitation",
+                        "workspace_id": "workspace",
+                        "membership_id": "agent",
+                        "installer_id": "human",
+                    }
+                )
+                adapter = adapter_mod.AndoAdapter(config)
+                with patch.object(adapter_mod.AndoAdapter, "_run", ready):
+                    self.assertTrue(await adapter.connect())
+                await adapter.disconnect()
+                sys.modules.pop("plugin.adapter", None)
+            marker = json.loads((home / "ando" / "agent.receiver.json").read_text())
+        self.assertEqual(
+            marker, {"plugin_version": CLIENT_INFO["version"], "pid": os.getpid()}
+        )
 
     async def test_local_image_handles_file_localhost_non_local_host_and_url_fragments(
         self,

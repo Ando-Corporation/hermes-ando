@@ -27,8 +27,8 @@ from .protocol import (
     verify_identity,
     verify_workspace_info,
 )
-from .state import DeliveryState
-from .transport import AndoTransport, listen, receive_inbox
+from .state import DeliveryState, receiver_marker
+from .transport import CLIENT_INFO, AndoTransport, listen, receive_inbox
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +41,13 @@ _reply_owner = contextvars.ContextVar("ando_reply_owner", default=None)
 
 
 def local_allowed_users(extra):
-    """Explicit operator policy; old invitation profiles also default private."""
+    """Explicit operator policy, else installer-only for existing profiles.
+
+    New profiles created by `hermes ando connect` save allowed_users: ["*"]
+    so Ando's conversation membership and Notify setting decide who reaches
+    the agent. Profiles where allowed_users was omitted stay installer-only
+    until an operator explicitly widens them.
+    """
     if os.getenv("ANDO_ALLOW_ALL_USERS", "").lower() in {"1", "true", "yes"}:
         return ["*"]
     if "ANDO_ALLOWED_USERS" in os.environ:
@@ -143,6 +149,17 @@ class AndoAdapter(BasePlatformAdapter):
             self._state = DeliveryState(
                 path, self.extra["workspace_id"], self.extra["membership_id"]
             )
+            # Upgrading files does not reload a running gateway; `hermes ando
+            # test` compares this with the installed version.
+            from .connection import private_write
+
+            try:
+                private_write(
+                    receiver_marker(Path(get_hermes_home()), self.extra["membership_id"]),
+                    {"plugin_version": CLIENT_INFO["version"], "pid": os.getpid()},
+                )
+            except OSError as exc:
+                logger.warning("Could not record the Ando receiver version (%s)", type(exc).__name__)
             if (
                 self._state.get("cursor") is None
                 and self.extra.get("credential_mode") != "invitation"

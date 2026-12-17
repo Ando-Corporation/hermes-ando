@@ -536,19 +536,33 @@ class HermesContractTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "message handler"):
             await asyncio.wait_for(self.adapter._delivery.handle(event()), 5)
 
-    async def test_invitation_defaults_private_and_explicit_widening(self):
+    async def test_invitation_defaults_to_ando_delivery_and_explicit_narrowing(self):
         from plugin.adapter import local_allowed_users
         with patch.dict(os.environ, {}, clear=True):
             extra = {"installer_id": "human", "credential_mode": "invitation"}
+            # Existing profiles with allowed_users omitted stay installer-only.
             self.assertEqual(local_allowed_users(extra), ["human"])
-            self.assertEqual(local_allowed_users({**extra, "allowed_users": []}), [])
+            # New profiles save ["*"] explicitly; explicit lists are honored.
             self.assertEqual(local_allowed_users({**extra, "allowed_users": ["*"]}), ["*"])
+            self.assertEqual(
+                local_allowed_users({**extra, "allowed_users": ["human"]}),
+                ["human"],
+            )
+            self.assertEqual(local_allowed_users({**extra, "allowed_users": []}), [])
+            self.assertEqual(
+                local_allowed_users({**extra, "allowed_users": ["human", "agent-2"]}),
+                ["human", "agent-2"],
+            )
+            with patch.dict(os.environ, {"ANDO_ALLOWED_USERS": "human"}):
+                self.assertEqual(local_allowed_users(extra), ["human"])
             with patch.dict(os.environ, {"ANDO_ALLOWED_USERS": "other, agent-2"}):
                 self.assertEqual(local_allowed_users(extra), ["other", "agent-2"])
             with patch.dict(os.environ, {"ANDO_ALLOW_ALL_USERS": "true"}):
                 self.assertEqual(local_allowed_users(extra), ["*"])
+            # Legacy OAuth profiles keep their private default.
+            self.assertEqual(local_allowed_users({"installer_id": "human"}), ["human"])
 
-    async def test_unknown_sender_cannot_start_host_turn(self):
+    async def test_sender_outside_explicit_allowed_users_cannot_start_host_turn(self):
         calls = []
         async def handler(incoming):
             calls.append(incoming)
@@ -560,6 +574,33 @@ class HermesContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, [])
         self.assertFalse(any(name in {"send_message", "reply_to_message"}
                              for name, _ in self.transport.calls))
+
+    async def test_default_invitation_profile_answers_another_agent(self):
+        from plugin.adapter import local_allowed_users
+        seen = []
+        async def handler(incoming):
+            seen.append(incoming.source.role_authorized)
+            return "reply"
+        self.adapter.set_message_handler(handler)
+        with patch.dict(os.environ, {}, clear=True):
+            self.adapter.extra = {
+                **self.adapter.extra,
+                "credential_mode": "invitation",
+                "installer_id": "human",
+                "allowed_users": ["*"],
+            }
+            self.adapter._delivery.allowed_users = set(local_allowed_users(self.adapter.extra))
+            original = self.transport.call
+            async def other_source(name, args):
+                result = await original(name, args)
+                if name == "get_message":
+                    result["data"]["authorWorkspaceMembershipId"] = "other-agent"
+                return result
+            self.transport.call = other_source
+            frame = event()
+            frame["payload"]["data"]["object"]["authorWorkspaceMembershipId"] = "other-agent"
+            await asyncio.wait_for(self.adapter._delivery.handle(frame), 5)
+        self.assertEqual(seen, [True])
 
     async def test_unchecked_source_does_not_delegate_authorization(self):
         seen = []

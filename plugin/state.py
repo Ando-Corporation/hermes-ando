@@ -12,6 +12,24 @@ import sqlite3
 from pathlib import Path
 
 
+def receiver_marker(home, membership_id):
+    """Where a gateway records the plugin version it loaded (adapter.connect)."""
+    return home / "ando" / f"{membership_id}.receiver.json"
+
+
+def loaded_receiver_version(home, membership_id, pid):
+    """The version the gateway process `pid` recorded, or None if it recorded none."""
+    if pid is None:
+        return None
+    try:
+        marker = json.loads(receiver_marker(home, membership_id).read_text())
+        if marker.get("pid") != pid:
+            return None
+        return marker.get("plugin_version")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 class DeliveryState:
     def __init__(self, path: Path, workspace_id: str, membership_id: str):
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

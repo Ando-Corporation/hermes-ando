@@ -13,6 +13,7 @@ import tempfile
 import uuid
 from urllib.parse import urlsplit
 
+from .portable import private_file_problem
 from .protocol import SetupRequired
 
 ENVIRONMENTS = {
@@ -42,10 +43,9 @@ def private_write(path, value):
 def read_connection(path):
     path = Path(path)
     try:
-        if path.is_symlink() or path.stat().st_mode & 0o077:
-            raise SetupRequired(
-                "Ando credentials must be a private regular file (mode 600)"
-            )
+        problem = private_file_problem(path)
+        if problem:
+            raise SetupRequired(problem)
         value = json.loads(path.read_text())
     except FileNotFoundError:
         raise SetupRequired(

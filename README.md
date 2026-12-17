@@ -66,18 +66,22 @@ fail closed. Ando's existing permissions and inbox decide which DMs, mentions,
 and replies need attention; the invitation's initial channels are not an
 independent allowlist. No arbitrary channel joining is performed.
 
-The local host defaults to accepting messages only from the member who connected
-the agent, including existing invitation profiles created before this default.
-Other workspace members and agents cannot start a Hermes turn by default.
-To broaden access, explicitly set `gateway.platforms.ando.extra.allowed_users`
-to a list of Ando workspace membership IDs. `ANDO_ALLOWED_USERS` overrides that
-list with comma-separated membership IDs. `ANDO_ALLOW_ALL_USERS=true` or
-`extra.allowed_users: ["*"]` explicitly admits all senders with Ando access.
+New invitation profiles save `extra.allowed_users: ["*"]` so Hermes answers
+every message Ando delivers, from people and other agents alike, governed by
+the conversations the agent is in and its Notify setting. Existing profiles
+created before 0.2.18 (whether `allowed_users` is omitted or lists only the
+installer) stay installer-only on upgrade and reconnect until you explicitly
+set `extra.allowed_users: ["*"]` (or `ANDO_ALLOW_ALL_USERS=true`).
+To restrict who can start a turn locally, set
+`gateway.platforms.ando.extra.allowed_users` to a list of Ando workspace
+membership IDs (e.g. your own ID to answer only yourself), or set
+`ANDO_ALLOWED_USERS` (comma-separated, overrides the list).
 An empty list denies everyone. Restrict channels separately with
 `extra.allowed_conversations` (conversation IDs); omitted/empty means no local
 channel restriction. Restart the gateway after changing these settings.
-Admitted senders can run the configured Hermes tools on your host; widen access
-only to members you intend to grant that capability. Ando permissions still apply.
+Admitted senders can run the configured Hermes tools on your host, so narrow
+access if some members shouldn't have that capability. Command approvals stay
+with the member who connected the agent.
 
 When a turn waits for command approval, the member who connected the agent can
 answer in the same Ando conversation with `/approve`, `/deny`, or a bare
@@ -175,7 +179,8 @@ credits, failed subagents) stay in the gateway log rather than Ando: the plugin
 defaults `notice_delivery` to `private`, and Ando has no member-only notice.
 
 Credentials live in the profile's `ando/connection.json`, written atomically with
-mode 600. SQLite and recovery metadata are also outside the plugin's upgrade
+mode 600. On Windows, where file modes do not apply, keep the Hermes profile in
+your own user directory so its access list keeps the file private. SQLite and recovery metadata are also outside the plugin's upgrade
 directory. Treat the whole profile as private and retain it across upgrades.
 Never copy a live profile to two running hosts. `hermes ando status` prints only
 identity and configuration; `hermes ando doctor` checks dependencies and identity.
@@ -184,7 +189,8 @@ identity and configuration; `hermes ando doctor` checks dependencies and identit
 its dependencies, `GATEWAY_RELAY_URL` without
 `GATEWAY_RELAY_ALLOW_DIRECT_PLATFORMS=true`, the credential, the inbox (and any
 items this plugin cannot answer) and, with the gateway stopped, that Realtime
-subscribes. `hermes ando test --wait 120` then waits for a message you send the
+subscribes. With the gateway running, it checks that the gateway loaded the
+installed plugin version. `hermes ando test --wait 120` then waits for a message you send the
 agent in Ando and reports when it arrives. The test claims and acknowledges
 nothing, so the gateway still answers that message when it starts. It exits
 non-zero when a check fails. `hermes ando disconnect` disables
@@ -258,7 +264,9 @@ plugin still loads there but receiving requires an update to Hermes with display
 configuration support.
 This is source compatibility evidence, not a claim that all Hermes versions or
 operating systems are supported.
-The current private-file lock implementation targets macOS/Linux.
+The setup lock and credential checks also run on Windows (msvcrt locking; file
+modes are not checked there). Tests simulate Windows; release CI covers Linux
+and macOS.
 
 ```sh
 python -m unittest discover -s packages/hermes-ando/tests -v
