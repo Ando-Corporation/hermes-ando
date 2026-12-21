@@ -16,6 +16,7 @@ from .connection import (
     redeem_invitation,
     validate_connection,
 )
+from . import mcp_mount
 from .portable import exclusive_lock
 from .protocol import (
     SetupRequired,
@@ -68,6 +69,23 @@ def setup_parser(parser):
         "--name",
         help="This bot's existing display name; only used for a new invitation",
     )
+    tools = connect.add_mutually_exclusive_group()
+    tools.add_argument(
+        "--ando-tools",
+        dest="ando_tools",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Give the Hermes model Ando's tools through Hermes's MCP client. "
+        + mcp_mount.TRADEOFF,
+    )
+    tools.add_argument(
+        "--no-ando-tools",
+        dest="ando_tools",
+        action="store_const",
+        const=False,
+        help="Remove Ando's tools from the Hermes model",
+    )
     sub.add_parser(
         "status", help="Show non-secret identity and receiving configuration"
     )
@@ -87,7 +105,8 @@ def setup_parser(parser):
         help="With the gateway stopped, wait for a message sent to this agent in Ando",
     )
     sub.add_parser(
-        "disconnect", help="Disable receiving; retain identity and recovery state"
+        "disconnect",
+        help="Disable receiving and remove Ando tools; retain identity and recovery state",
     )
     recover = sub.add_parser(
         "recover",
@@ -118,7 +137,7 @@ def configured_identity(config):
     )
 
 
-async def connect(args, home, config, save_config):
+async def connect(args, home, config, save_config, env=None):
     preflight(config)
     path = home / "ando" / "connection.json"
     previous = read_connection(path) if path.exists() else None
@@ -209,6 +228,9 @@ async def connect(args, home, config, save_config):
     # New profiles default to ["*"] so Ando decides who reaches the agent.
     # Reconnects preserve the existing profile's saved list (including
     # installer-only or empty) and keep omitted allowed_users installer-only.
+    for marker in (mcp_mount.MARKER, mcp_mount.KEY_MARKER):
+        if extra and marker in extra:
+            platform_extra[marker] = extra[marker]
     if not extra:
         platform_extra["allowed_users"] = ["*"]
     elif "allowed_users" in extra:
@@ -222,10 +244,17 @@ async def connect(args, home, config, save_config):
     from .display import configure_reply_only
 
     configure_reply_only(config)
+    ando_tools = getattr(args, "ando_tools", None)
+    warning = mcp_mount.apply(config, connection, ando_tools, home, env)
     save_config(config)
+    mcp_mount.settle(home)
     print(
         "Ando identity verified. Start or restart the existing Hermes gateway. Receiving is not yet verified."
     )
+    if warning:
+        print(warning)
+    else:
+        print_ando_tools(config, ando_tools)
     print(
         "Complete the invitation's introduction once, then verify a fresh DM and follow-up while Hermes is idle."
     )
@@ -240,6 +269,28 @@ async def connect(args, home, config, save_config):
             }
         )
     )
+
+
+def print_ando_tools(config, requested):
+    if mcp_mount.mounted(config):
+        print(
+            "Ando tools are on for the Hermes model when the gateway next starts. "
+            + mcp_mount.TRADEOFF
+            + " Turn them off with `hermes ando connect --no-ando-tools`."
+        )
+    elif mcp_mount.unmanaged(config):
+        print(
+            "config.yaml has an mcp_servers.ando entry this plugin did not write, so "
+            "the model may still have Ando tools. Remove it yourself to turn them off."
+        )
+    elif requested is False:
+        print("Ando tools removed from the Hermes model.")
+    else:
+        print(
+            "Ando tools are off: the model replies through this plugin but cannot call "
+            "Ando's tools. To turn them on, run `hermes ando connect --ando-tools`. "
+            + mcp_mount.TRADEOFF
+        )
 
 
 HELLO_TIMEOUT_SECONDS = 15
@@ -444,12 +495,18 @@ async def execute(args):
             finally:
                 release_scoped_lock("ando", lock)
         elif args.operation == "disconnect":
+            removed = mcp_mount.remove(config, home)
             if extra:
                 config["gateway"]["platforms"]["ando"]["enabled"] = False
                 save_config(config)
+                mcp_mount.settle(home)
             print(
-                "Ando receiving disabled in configuration. Restart the gateway to apply. Identity and recovery state retained."
+                "Ando receiving disabled in configuration"
+                + (" and Ando tools removed" if removed else "")
+                + ". Restart the gateway to apply. Identity and recovery state retained."
             )
+            if mcp_mount.unmanaged(config):
+                print_ando_tools(config, False)
         elif args.operation == "recover":
             from gateway.status import acquire_scoped_lock
             from .state import DeliveryState
@@ -516,6 +573,7 @@ async def execute(args):
                         .get("platforms", {})
                         .get("ando", {})
                         .get("enabled", False),
+                        "ando_tools": mcp_mount.mounted(config),
                     }
                 )
             )

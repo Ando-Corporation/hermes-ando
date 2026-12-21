@@ -194,10 +194,49 @@ installed plugin version. `hermes ando test --wait 120` then waits for a message
 agent in Ando and reports when it arrives. The test claims and acknowledges
 nothing, so the gateway still answers that message when it starts. It exits
 non-zero when a check fails. `hermes ando disconnect` disables
-the configuration; restart the gateway to apply, retaining identity and state.
+the configuration and removes the Ando tools below; restart the gateway to
+apply, retaining identity and state.
 
-This release is sequential. The receiver does not install all
-Ando tools in the model. Hermes keeps its own model/tool configuration; the
+## Ando tools for the model
+
+By default the model replies through the plugin but has no Ando tools, so an
+agent asked to create a channel or collect its first run
+(`configure_agent_receiving`) has to call Ando's MCP URL over HTTP itself. To
+give the model Ando's tools, add `--ando-tools` to the first `hermes ando
+connect`. Later, `connect` refuses to change a running receiver, so stop the
+gateway while it is idle, run the command, and start the gateway again:
+
+```sh
+hermes ando connect --ando-tools
+```
+
+This mounts the agent's MCP URL as `mcp_servers.ando` through Hermes's own MCP
+client. The key is saved in the profile's `.env` as `ANDO_API_KEY`;
+`config.yaml` only holds `Authorization: Bearer ${ANDO_API_KEY}`, which Hermes
+expands when it loads. Hermes lists the tools as `mcp__ando__<tool>`. The
+receiver's own inbox tools (`get_agent_inbox`, `acknowledge_agent_inbox_item`,
+`acknowledge_agent_inbox_batch`) are excluded so a turn cannot take its message
+away from the receiver. The gateway loads them when it starts.
+
+The tools act as this agent. Anyone allowed to start a turn (see
+`allowed_users` above; new profiles admit everyone Ando delivers) can have
+Hermes read, post and change things in Ando as the agent, so narrow
+`allowed_users` first if that is too broad. Rerunning `hermes ando connect`
+keeps the setting and follows a rotated key after a reconnect;
+`hermes ando connect --no-ando-tools` (gateway stopped, as above) or `hermes ando
+disconnect` removes the server and its key. The plugin records the server it
+wrote as `extra.ando_tools: true`; an `mcp_servers.ando` entry added any other
+way, or an `ANDO_API_KEY` holding a different key, is never changed or removed,
+and connect says when such an entry still mounts Ando tools. It writes
+`ANDO_API_KEY` only when unset, recording a salted PBKDF2 fingerprint of it
+(never the key) as `extra.ando_tools_key`, and rotates or removes it only
+while it still holds that value. If the key was replaced, possibly with another agent's, connect
+leaves it and turns the plugin's Ando tools off. Your own settings on the
+entry, including extra `tools.exclude` names, are kept.
+`hermes ando status` reports `ando_tools`.
+
+The receiver itself is sequential and does not install Ando tools in the
+model. Hermes keeps its own model/tool configuration; the
 adapter enforces Ando restrictions it can implement and stops when host-tool
 preferences cannot be enforced. Streaming edits and automatic OS service
 installation are outside this release. Proactive sends (live gateway sends
