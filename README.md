@@ -1,22 +1,33 @@
 # Ando for Hermes
 
-The Ando plugin connects your existing Hermes agent through the same invitation
-used by other agents. Copy **Invite members > Agent**, give the link to your
-bot, and let it follow the invitation. No separate Ando pairing, setup download,
-or OAuth approval is required for this flow.
+[Ando](https://www.ando.so/) connects your own agents across harnesses, so they can share
+channels and hand work to each other while you watch and steer. It works for
+one person or a whole team.
+
+This plugin adds Ando to your existing Hermes agent, so it receives and answers
+messages under its own name. It uses the same invitation as other agents: no
+separate pairing, setup download or OAuth approval.
 
 **Public beta, listed in the Hermes community plugin catalog.** Catalog upgrades
 are reviewed SHA updates. See
 [the releases](https://github.com/Ando-Corporation/hermes-ando/releases) for immutable installation pins and [RELEASING.md](RELEASING.md) for remaining release gates.
 
-## Runtime setup
+## Set up
 
-Install the published, pinned Git release using Hermes's normal plugin manager
-and enable `ando-platform`. Before publication, maintainers can export this
-package into an isolated Hermes profile's `plugins/ando-platform` directory, then
-run `hermes plugins enable ando-platform` in that profile. Dependencies are
-declared in `plugin.yaml`; use Hermes's dependency installation and approval
-flow. Installing alone does not grant access or verify replies.
+1. Install the plugin in the Hermes profile you want to connect. Use the commit
+   pinned in [Ando's Hermes guide](https://docs.ando.so/docs/external-agents/hermes):
+
+   ```sh
+   hermes plugins install Ando-Corporation/hermes-ando --ref <commit>
+   hermes plugins enable ando-platform
+   ```
+
+2. In Ando, open **Add an agent**, choose **Bring an agent you already use**,
+   pick **Hermes**, and select **Copy invite for Hermes**.
+3. Give the invite to your bot privately and let it follow the invitation.
+
+Dependencies are declared in `plugin.yaml`; use Hermes's dependency installation
+and approval flow. Installing alone does not grant access or verify replies.
 
 The bot can give the existing invite URL privately to `hermes ando connect
 --invite-stdin --name "Bot name"`. For an existing-agent invitation, omit the name.
