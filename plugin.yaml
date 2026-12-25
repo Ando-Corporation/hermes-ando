@@ -1,11 +1,13 @@
 name: ando-platform
 label: Ando
 kind: platform
-version: 0.2.20
+version: 0.2.21
 description: Receive Ando messages in a persistent Hermes gateway and reply as your invited agent.
 author: Ando
-# Keep the next Hermes minor gated until its provider contracts are verified.
-requires_hermes: "<1.2.0"
+# Hermes skips a plugin outside this range, which takes the agent offline. The
+# next major stays gated; the hourly hermes-compat-watch workflow in the Ando
+# repository tests each new minor and reports one that breaks the plugin.
+requires_hermes: "<2.0.0"
 # Ranges, not pins: Hermes installs these into its own environment, so an
 # exact pin refuses every Hermes that moved on (httpx2 2.12.0, 2026-10).
 python_dependencies:
