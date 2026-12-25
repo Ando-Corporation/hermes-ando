@@ -294,9 +294,11 @@ to the old module paths only on releases before that package existed. MCP 2 uses
 the declared httpx2 client directly, without Hermes's private HTTP-client helper.
 No credentials or profile state are migrated.
 
-The plugin and catalog template require Hermes `<1.2.0`. The next minor remains
-gated until its provider contracts pass; this ceiling does not claim every older
-release was tested. The provider suite covers Hermes v1.1.1
+The plugin and catalog template require Hermes `<2.0.0`. New 1.x releases load
+without a plugin update, so an update does not take an agent offline; Ando runs
+the provider suite on each new release and fixes the plugin when one breaks it.
+The next major remains gated until its provider contracts pass. The range does
+not claim every release in it was tested. The provider suite covers Hermes v1.1.1
 (`4f19896848cf7d09d934ec99c12f1c2e6c7de6ec`), v1.0.8
 (`a6a705983d77be85fa50121eb5f7768f4f6c321d`), v1.0.2
 (`750c82d8c6ea29fe0d431cd71d4baef86692eb64`), v1.0.0
