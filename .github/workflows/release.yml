@@ -36,7 +36,7 @@ jobs:
         with:
           # PRs use a fixed fixture. Releases test their own event commit, so
           # candidate code cannot run in the default branch's cache scope.
-          ref: ${{ github.event_name == 'pull_request' && 'bc249ba6e9d2105ccc88d552c0828a97284362ca' || github.sha }}
+          ref: ${{ github.event_name == 'pull_request' && 'bf016e673c59936d3e7cdde300ae778c08bbda5e' || github.sha }}
           persist-credentials: false
           path: candidate
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -48,7 +48,7 @@ jobs:
       - name: Verify provenance and package the exact public commit
         id: package
         env:
-          PUBLIC_COMMIT: ${{ github.event_name == 'pull_request' && 'bc249ba6e9d2105ccc88d552c0828a97284362ca' || github.sha }}
+          PUBLIC_COMMIT: ${{ github.event_name == 'pull_request' && 'bf016e673c59936d3e7cdde300ae778c08bbda5e' || github.sha }}
         run: |
           python automation/ci/release.py candidate "$PUBLIC_COMMIT" --output "$RUNNER_TEMP/release" > "$RUNNER_TEMP/metadata.json"
           version=$(jq -r .version "$RUNNER_TEMP/metadata.json")
@@ -97,7 +97,7 @@ jobs:
           path: automation
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event_name == 'pull_request' && 'bc249ba6e9d2105ccc88d552c0828a97284362ca' || github.sha }}
+          ref: ${{ github.event_name == 'pull_request' && 'bf016e673c59936d3e7cdde300ae778c08bbda5e' || github.sha }}
           persist-credentials: false
           path: candidate
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
