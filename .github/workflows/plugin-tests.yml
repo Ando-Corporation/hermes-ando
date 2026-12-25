@@ -13,7 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        hermes: [v0.21.7, v0.22.2, v0.23.6, v1.0.0]
+        hermes: [v0.21.7, v0.22.2, v0.23.6, v1.0.0, v1.1.1]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -44,6 +44,13 @@ jobs:
         with:
           repository: NousResearch/hermes-agent
           ref: 2e0157dd930767521e3f9ed1a7f61a7b59a0576d
+          persist-credentials: false
+          path: .hermes-source
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: matrix.hermes == 'v1.1.1'
+        with:
+          repository: NousResearch/hermes-agent
+          ref: 4f19896848cf7d09d934ec99c12f1c2e6c7de6ec
           persist-credentials: false
           path: .hermes-source
       - uses: actions/setup-python@v6

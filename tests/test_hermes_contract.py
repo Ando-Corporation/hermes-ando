@@ -95,7 +95,8 @@ class HermesContractTests(unittest.IsolatedAsyncioTestCase):
             plugin_dir / "plugin.yaml", plugin_dir, "fixture", "fixture"
         )
         self.assertIsNotNone(manifest)
-        for version, allowed in [("0.23.6", True), ("1.0.0", True), ("1.1.0", False)]:
+        for version, allowed in [("0.23.6", True), ("1.0.0", True),
+                                 ("1.1.1", True), ("1.2.0", False)]:
             with self.subTest(version=version), patch(
                 "hermes_cli.plugins_manifest.running_hermes_version", return_value=version
             ):

@@ -647,11 +647,14 @@ class AndoAdapter(BasePlatformAdapter):
             result = await self._send_files(chat_id, [(path, None) for path, _ in batch], caption)
             delivered = delivered or result.success
             failed += 0 if result.success else len(batch)
+        noticed = False
         if failed:
-            # Hermes reports a failed batch only in its log; say so where it was asked.
-            await self._warn_images_missing(chat_id, failed, metadata)
+            # Hermes before 1.0.8 reports a failed batch only in its log, so say so where
+            # it was asked. Later releases post their own notice unless told one went out.
+            noticed = await self._warn_images_missing(chat_id, failed, metadata)
         return SendResult(success=delivered,
-                          error=None if delivered else "all images failed to send")
+                          error=None if delivered else "all images failed to send",
+                          raw_response={"failure_notice_sent": True} if noticed else None)
 
     async def _warn_images_missing(self, chat_id, count, metadata):
         text = (failure_text("image/") if count == 1
@@ -660,11 +663,13 @@ class AndoAdapter(BasePlatformAdapter):
             # emit_warning honors the operator's warning-notification setting.
             warn = getattr(self, "emit_warning", None)
             if warn is not None:
-                await warn(chat_id, text, metadata=metadata)
+                result = await warn(chat_id, text, metadata=metadata)
             else:
-                await self.send(chat_id, text, metadata=metadata)
+                result = await self.send(chat_id, text, metadata=metadata)
         except Exception as exc:  # noqa: BLE001 - the images already failed; only log
             logger.warning("Ando image failure notice was not posted (%s)", type(exc).__name__)
+            return False
+        return getattr(result, "success", True)
 
     async def get_chat_info(self, chat_id):
         return {"name": "Ando", "type": "dm"}
