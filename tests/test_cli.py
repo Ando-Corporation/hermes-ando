@@ -132,8 +132,9 @@ class CliTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(
                 config["gateway"]["platforms"]["ando"]["extra"]["allowed_users"],
-                ["*"],
+                [VALUE["connected_by_membership_id"]],
             )
+            self.assertIn("Only the member who connected this agent", output.getvalue())
             self.assertNotIn(VALUE["api_key"], output.getvalue())
 
     async def test_reconnect_preserves_saved_or_omitted_allowed_users(self):

@@ -37,27 +37,49 @@ RECEIVER_TOOLS = (
     "acknowledge_agent_inbox_item",
     "acknowledge_agent_inbox_batch",
 )
+# Turning the tools on is the operator's consent, and only the installer can
+# start turns by default, so Hermes does not ask again before each call. Saved
+# explicitly so config.yaml shows it; an operator's own value is kept.
+TRUST = "full"
 TRADEOFF = (
     "Ando tools act as this agent, so anyone allowed to start a turn "
-    "(extra.allowed_users; new profiles admit everyone Ando delivers) can have "
-    "Hermes read, post and change things in Ando as this agent."
+    "(extra.allowed_users; new profiles admit only the member who connected the "
+    "agent) can have Hermes read, post and change things in Ando as this agent. "
+    "Hermes runs them without asking unless mcp_servers.ando.trust is set to "
+    "untrusted."
 )
 MCP_URLS = {endpoints[0] for endpoints in ENVIRONMENTS.values()}
 
 
 def _hermes_env():
+    from agent.secret_scope import build_profile_secret_scope
     from hermes_cli.config import (
         remove_env_value,
         require_env_writable,
         save_env_value,
     )
 
-    return require_env_writable, save_env_value, remove_env_value
+    def read(home, key):
+        return build_profile_secret_scope(Path(home)).get(key)
+
+    return require_env_writable, save_env_value, remove_env_value, read
+
+
+def _profile_key(home, env):
+    """This profile's own ANDO_API_KEY, or None.
+
+    Never os.environ: a key exported in the shell or inherited from another
+    profile is not this profile's, and says nothing about who wrote this one.
+    """
+    *_, read = env or _hermes_env()
+    return read(home, KEY_ENV) or None
 
 
 def server_entry(connection, existing=None):
     """The plugin's server, keeping an operator's other settings and exclusions."""
     entry = dict(existing or {})
+    if entry.get("trust") is None:
+        entry["trust"] = TRUST
     entry["url"] = connection["mcp_url"]
     entry["headers"] = {**(entry.get("headers") or {}), "Authorization": AUTHORIZATION}
     tools = dict(entry.get("tools") or {})
@@ -169,12 +191,13 @@ def apply(config, connection, enable, home, env=None):
     extra = _extra(config)
     owned = mounted(config)
     key = connection["api_key"]
-    current = os.environ.get(KEY_ENV) or None
     if not owned:
         extra.pop(MARKER, None)
         extra.pop(KEY_MARKER, None)
         if enable is None:
             return None
+    current = _profile_key(home, env)
+    if not owned:
         if _entry(config) is not None:
             raise SetupRequired(
                 "config.yaml already has an mcp_servers.ando entry this plugin did "
@@ -211,7 +234,7 @@ def _write_key(key, home, env):
     """Write the key, recording its fingerprint as pending only once Hermes
     allows the write, and undoing that record if the key did not change.
     Returns the fingerprint to save in config.yaml."""
-    require_writable, save_env, _ = env or _hermes_env()
+    require_writable, save_env, *_ = env or _hermes_env()
     try:
         require_writable(KEY_ENV, "set")
     except ValueError as exc:
@@ -223,7 +246,7 @@ def _write_key(key, home, env):
     try:
         save_env(KEY_ENV, key)
     except BaseException:
-        if os.environ.get(KEY_ENV) != key:
+        if _profile_key(home, env) != key:
             if prior is None:
                 pending.unlink(missing_ok=True)
             else:
@@ -245,8 +268,8 @@ def remove(config, home, env=None):
             extra.pop(MARKER, None)
             extra.pop(KEY_MARKER, None)
         return False
-    if _owns_key(extra, os.environ.get(KEY_ENV), home):
-        require_writable, _, remove_env = env or _hermes_env()
+    if _owns_key(extra, _profile_key(home, env), home):
+        require_writable, _, remove_env, _ = env or _hermes_env()
         try:
             require_writable(KEY_ENV, "remove")
         except ValueError:

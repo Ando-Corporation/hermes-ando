@@ -1,5 +1,6 @@
 """Provider-independent checks for the documented ando.realtime.v1 wire shape."""
 
+import os
 import re
 from urllib.parse import urlsplit
 
@@ -127,6 +128,23 @@ def message_reference(frame, workspace_id, membership_id):
         "thread_id": event.get("related", {}).get("thread_root_message_id")
         or obj["id"],
     }
+
+
+def local_allowed_users(extra):
+    """Explicit operator policy, else installer-only.
+
+    New profiles created by `hermes ando connect` save the installer's ID.
+    Profiles created by 0.2.18 to 0.2.21 saved ["*"], which is kept.
+    """
+    if os.getenv("ANDO_ALLOW_ALL_USERS", "").lower() in {"1", "true", "yes"}:
+        return ["*"]
+    if "ANDO_ALLOWED_USERS" in os.environ:
+        return [value.strip() for value in os.environ["ANDO_ALLOWED_USERS"].split(",")
+                if value.strip()]
+    values = extra.get("allowed_users", [extra.get("installer_id")])
+    if not isinstance(values, list) or any(not isinstance(v, str) or not v for v in values):
+        raise SetupRequired("Ando allowed_users must be a list of membership IDs")
+    return values
 
 
 def lock_acquired(result):

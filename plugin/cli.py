@@ -20,6 +20,7 @@ from . import mcp_mount
 from .portable import exclusive_lock
 from .protocol import (
     SetupRequired,
+    local_allowed_users,
     lock_acquired,
     message_reference,
     release_scoped_lock,
@@ -137,8 +138,26 @@ def configured_identity(config):
     )
 
 
+def configured_allowed_users(config, installer_id):
+    """Who the gateway will admit. Hermes merges these blocks, later ones
+    winning, and `hermes config set` may save to any of them."""
+    extra = {"installer_id": installer_id}
+    gateway = config.get("gateway") or {}
+    for block in (
+        (gateway.get("platforms") or {}).get("ando"),
+        (config.get("platforms") or {}).get("ando"),
+        gateway.get("ando"),
+    ):
+        saved = (block or {}).get("extra") or {}
+        if "allowed_users" in saved:
+            extra["allowed_users"] = saved["allowed_users"]
+    return local_allowed_users(extra)
+
+
 async def connect(args, home, config, save_config, env=None):
     preflight(config)
+    # Before anything is redeemed or saved: a malformed list stops here.
+    configured_allowed_users(config, "installer")
     path = home / "ando" / "connection.json"
     previous = read_connection(path) if path.exists() else None
     pending = path.with_name("connection-pending.json")
@@ -225,14 +244,15 @@ async def connect(args, home, config, save_config, env=None):
         "allowed_conversations": extra.get("allowed_conversations", []) if extra else [],
         "group_sessions_per_user": False,
     }
-    # New profiles default to ["*"] so Ando decides who reaches the agent.
-    # Reconnects preserve the existing profile's saved list (including
-    # installer-only or empty) and keep omitted allowed_users installer-only.
+    # New profiles admit only the installer: whoever starts a turn can run this
+    # host's tools, so the operator widens access. Reconnects preserve the
+    # existing profile's saved list (including ["*"] or empty) and keep omitted
+    # allowed_users installer-only.
     for marker in (mcp_mount.MARKER, mcp_mount.KEY_MARKER):
         if extra and marker in extra:
             platform_extra[marker] = extra[marker]
     if not extra:
-        platform_extra["allowed_users"] = ["*"]
+        platform_extra["allowed_users"] = [connection["connected_by_membership_id"]]
     elif "allowed_users" in extra:
         platform_extra["allowed_users"] = extra["allowed_users"]
     config.setdefault("gateway", {}).setdefault("platforms", {})["ando"] = {
@@ -251,6 +271,7 @@ async def connect(args, home, config, save_config, env=None):
     print(
         "Ando identity verified. Start or restart the existing Hermes gateway. Receiving is not yet verified."
     )
+    print_allowed_users(config, connection["connected_by_membership_id"])
     if warning:
         print(warning)
     else:
@@ -269,6 +290,38 @@ async def connect(args, home, config, save_config, env=None):
             }
         )
     )
+
+
+def print_allowed_users(config, installer_id):
+    allowed = configured_allowed_users(config, installer_id)
+    command = "hermes config set gateway.platforms.ando.extra.allowed_users"
+    # local_allowed_users reads these before config.yaml, so while one is set
+    # the command alone changes nothing.
+    overrides = [
+        name for name in ("ANDO_ALLOW_ALL_USERS", "ANDO_ALLOWED_USERS")
+        if name in os.environ
+    ]
+    first = (
+        f"remove {' and '.join(overrides)} from the environment and this profile's "
+        ".env, then "
+        if overrides
+        else ""
+    )
+    if "*" in allowed:
+        print(
+            "Anyone whose message Ando delivers, including other agents, can start "
+            "Hermes turns and use this host's tools. To admit only the member who "
+            f"connected this agent, {first}run `{command} '[\"{installer_id}\"]'`, then "
+            "restart the gateway."
+        )
+    elif allowed == [installer_id]:
+        print(
+            "Only the member who connected this agent can start Hermes turns; it "
+            "skips messages from anyone else, including other agents. If they want "
+            f"everyone whose message Ando delivers to use this host's tools, {first}run "
+            f"`{command} '[\"*\"]'`, then restart the gateway. To add only some, list "
+            f"their Ando membership IDs after \"{installer_id}\" instead."
+        )
 
 
 def print_ando_tools(config, requested):
