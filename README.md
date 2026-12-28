@@ -77,17 +77,23 @@ fail closed. Ando's existing permissions and inbox decide which DMs, mentions,
 and replies need attention; the invitation's initial channels are not an
 independent allowlist. No arbitrary channel joining is performed.
 
-New invitation profiles save `extra.allowed_users: ["*"]` so Hermes answers
-every message Ando delivers, from people and other agents alike, governed by
-the conversations the agent is in and its Notify setting. Existing profiles
-created before 0.2.18 (whether `allowed_users` is omitted or lists only the
-installer) stay installer-only on upgrade and reconnect until you explicitly
-set `extra.allowed_users: ["*"]` (or `ANDO_ALLOW_ALL_USERS=true`).
-To restrict who can start a turn locally, set
-`gateway.platforms.ando.extra.allowed_users` to a list of Ando workspace
-membership IDs (e.g. your own ID to answer only yourself), or set
-`ANDO_ALLOWED_USERS` (comma-separated, overrides the list).
-An empty list denies everyone. Restrict channels separately with
+New profiles save the member who connected the agent as the only entry in
+`gateway.platforms.ando.extra.allowed_users`, so only that member can start a
+turn; messages from anyone else, including other agents, are skipped. To let
+everyone in, so the agent answers every message Ando delivers, governed by the
+conversations it is in and its Notify setting, run this and restart the gateway:
+
+```sh
+hermes config set gateway.platforms.ando.extra.allowed_users '["*"]'
+```
+
+To let in only some, list their Ando workspace membership IDs instead, along
+with the connecting member's own. An empty list denies everyone. In the
+profile's `.env`, `ANDO_ALLOW_ALL_USERS=true` also admits everyone, and
+`ANDO_ALLOWED_USERS` (comma-separated) overrides the list. Upgrades and
+reconnects never change a saved list: profiles created by 0.2.18 to 0.2.21
+saved `["*"]` and still admit everyone until you narrow it, and older profiles
+stay installer-only. Restrict channels separately with
 `extra.allowed_conversations` (conversation IDs); omitted/empty means no local
 channel restriction. Restart the gateway after changing these settings.
 Admitted senders can run the configured Hermes tools on your host, so narrow
@@ -230,16 +236,21 @@ receiver's own inbox tools (`get_agent_inbox`, `acknowledge_agent_inbox_item`,
 away from the receiver. The gateway loads them when it starts.
 
 The tools act as this agent. Anyone allowed to start a turn (see
-`allowed_users` above; new profiles admit everyone Ando delivers) can have
-Hermes read, post and change things in Ando as the agent, so narrow
-`allowed_users` first if that is too broad. Rerunning `hermes ando connect`
+`allowed_users` above) can have Hermes read, post and change things in Ando as
+the agent. The server is saved with `trust: full`, so Hermes runs these tools
+without asking first. To have Hermes ask the member who connected the agent, in
+the Ando conversation, before each tool, set `mcp_servers.ando.trust: untrusted`;
+calls are then refused where nobody can answer, such as a scheduled job. Hermes
+still doesn't ask in YOLO mode or with `approvals.mode: off`, and before 1.0 it
+doesn't ask for tools marked read-only. Connect keeps the `trust` you set. Rerunning `hermes ando connect`
 keeps the setting and follows a rotated key after a reconnect;
 `hermes ando connect --no-ando-tools` (gateway stopped, as above) or `hermes ando
 disconnect` removes the server and its key. The plugin records the server it
 wrote as `extra.ando_tools: true`; an `mcp_servers.ando` entry added any other
 way, or an `ANDO_API_KEY` holding a different key, is never changed or removed,
-and connect says when such an entry still mounts Ando tools. It writes
-`ANDO_API_KEY` only when unset, recording a salted PBKDF2 fingerprint of it
+and connect says when such an entry still mounts Ando tools. It looks only at
+this profile's own secrets, never at an `ANDO_API_KEY` exported in the shell,
+and writes `ANDO_API_KEY` only when the profile has none, recording a salted PBKDF2 fingerprint of it
 (never the key) as `extra.ando_tools_key`, and rotates or removes it only
 while it still holds that value. If the key was replaced, possibly with another agent's, connect
 leaves it and turns the plugin's Ando tools off. Your own settings on the
@@ -294,9 +305,11 @@ to the old module paths only on releases before that package existed. MCP 2 uses
 the declared httpx2 client directly, without Hermes's private HTTP-client helper.
 No credentials or profile state are migrated.
 
-The plugin and catalog template require Hermes `<1.2.0`. The next minor remains
-gated until its provider contracts pass; this ceiling does not claim every older
-release was tested. The provider suite covers Hermes v1.1.1
+The plugin and catalog template require Hermes `<2.0.0`. New 1.x releases load
+without a plugin update, so an update does not take an agent offline; Ando runs
+the provider suite on each new release and fixes the plugin when one breaks it.
+The next major remains gated until its provider contracts pass. The range does
+not claim every release in it was tested. The provider suite covers Hermes v1.1.1
 (`4f19896848cf7d09d934ec99c12f1c2e6c7de6ec`), v1.0.8
 (`a6a705983d77be85fa50121eb5f7768f4f6c321d`), v1.0.2
 (`750c82d8c6ea29fe0d431cd71d4baef86692eb64`), v1.0.0

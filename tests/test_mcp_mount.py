@@ -36,11 +36,13 @@ ENTRY = {
             "acknowledge_agent_inbox_batch",
         ]
     },
+    "trust": "full",
 }
 
 
 class Env:
-    """Stands in for Hermes's .env helpers, publishing to os.environ as they do."""
+    """Stands in for one profile's .env and Hermes's helpers for it, which also
+    publish to os.environ."""
 
     def __init__(self, blocked=False):
         self.values = {}
@@ -62,7 +64,10 @@ class Env:
         os.environ.pop(key, None)
 
     def helpers(self):
-        return self.require_writable, self.save, self.remove
+        return self.require_writable, self.save, self.remove, self.read
+
+    def read(self, home, key):
+        return self.values.get(key)
 
 
 def args(**values):
@@ -175,10 +180,10 @@ class MountTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.env.values, {})
 
     async def test_never_overwrites_another_ando_api_key(self):
-        os.environ["ANDO_API_KEY"] = "someone-elses-key"
+        self.env.save("ANDO_API_KEY", "someone-elses-key")
         with self.assertRaisesRegex(SetupRequired, "different key"):
             await self.run_connect({}, ando_tools=True)
-        self.assertEqual(self.env.values, {})
+        self.assertEqual(self.env.values, {"ANDO_API_KEY": "someone-elses-key"})
 
     async def test_reports_a_locked_env_instead_of_half_mounting(self):
         self.env.blocked = True
@@ -192,13 +197,13 @@ class MountTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(SetupRequired):
             await self.run_connect({}, ando_tools=True)
         # The administrator then provisions the same key themselves.
-        os.environ["ANDO_API_KEY"] = VALUE["api_key"]
+        self.env.save("ANDO_API_KEY", VALUE["api_key"])
         self.env.blocked = False
         first, _ = await self.run_connect({}, ando_tools=True)
         self.assertNotIn("ando_tools_key", first["gateway"]["platforms"]["ando"]["extra"])
         saved, output = await self.run_connect(first, ando_tools=False)
         self.assertNotIn("ando", saved.get("mcp_servers", {}))
-        self.assertEqual(os.environ["ANDO_API_KEY"], VALUE["api_key"])
+        self.assertEqual(self.env.values, {"ANDO_API_KEY": VALUE["api_key"]})
         self.assertIn("removed", output)
 
     async def test_failed_env_write_leaves_no_pending_claim(self):
@@ -216,11 +221,11 @@ class MountTests(unittest.IsolatedAsyncioTestCase):
             "mcp_servers": {"ando": copy.deepcopy(ENTRY)},
             "gateway": {"platforms": {"ando": {"extra": dict(markers)}}},
         }
-        os.environ["ANDO_API_KEY"] = VALUE["api_key"]
+        self.env.save("ANDO_API_KEY", VALUE["api_key"])
         self.env.blocked = True
         self.assertTrue(mcp_mount.remove(config, self.home, self.env.helpers()))
         self.assertEqual(config["mcp_servers"], {})
-        self.assertEqual(os.environ["ANDO_API_KEY"], VALUE["api_key"])
+        self.assertEqual(self.env.values, {"ANDO_API_KEY": VALUE["api_key"]})
 
     def test_disconnect_removes_the_mounted_server_and_its_own_key(self):
         markers = {
@@ -258,13 +263,105 @@ class MountTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_never_removes_a_key_it_did_not_write(self):
         # Set before opting in: shared with something else in this profile.
-        os.environ["ANDO_API_KEY"] = VALUE["api_key"]
+        self.env.save("ANDO_API_KEY", VALUE["api_key"])
         first, _ = await self.run_connect({}, ando_tools=True)
         self.assertNotIn("ando_tools_key", first["gateway"]["platforms"]["ando"]["extra"])
-        self.assertEqual(self.env.values, {})
         saved, _ = await self.run_connect(first, ando_tools=False)
         self.assertNotIn("ando", saved.get("mcp_servers", {}))
+        self.assertEqual(self.env.values, {"ANDO_API_KEY": VALUE["api_key"]})
+
+    async def test_ignores_another_key_in_the_ambient_environment(self):
+        # Exported in the shell, or another profile's: never this profile's key.
+        os.environ["ANDO_API_KEY"] = "ambient-key"
+        first, output = await self.run_connect({}, ando_tools=True)
+        self.assertIn("Ando tools are on", output)
+        self.assertEqual(self.env.values, {"ANDO_API_KEY": VALUE["api_key"]})
+        self.assertIn("ando_tools_key", first["gateway"]["platforms"]["ando"]["extra"])
+
+        os.environ["ANDO_API_KEY"] = "ambient-key"
+        rotated = dict(VALUE, api_key="rotated-private-key")
+        second, output = await self.run_connect(copy.deepcopy(first), rotated)
+        self.assertIn("Ando tools are on", output)
+        self.assertEqual(self.env.values, {"ANDO_API_KEY": "rotated-private-key"})
+
+        os.environ["ANDO_API_KEY"] = "ambient-key"
+        await self.run_connect(second, ando_tools=False)
+        self.assertEqual(self.env.values, {})
+
+    async def test_the_agents_key_in_the_ambient_environment_is_not_the_profiles(self):
+        # The gateway may start without the shell that exported it.
+        os.environ["ANDO_API_KEY"] = VALUE["api_key"]
+        first, _ = await self.run_connect({}, ando_tools=True)
+        self.assertEqual(self.env.values, {"ANDO_API_KEY": VALUE["api_key"]})
+        # An ambient copy proves nothing about a profile key someone replaced.
+        self.env.values["ANDO_API_KEY"] = "another-agents-key"
         self.assertEqual(os.environ["ANDO_API_KEY"], VALUE["api_key"])
+        self.assertTrue(mcp_mount.remove(first, self.home, self.env.helpers()))
+        self.assertEqual(self.env.values, {"ANDO_API_KEY": "another-agents-key"})
+
+    async def test_reports_who_the_gateway_admits_wherever_hermes_saved_it(self):
+        def extra(allowed):
+            return {"ando": {"extra": {"allowed_users": allowed}}}
+
+        first, output = await self.run_connect({})
+        self.assertIn("Only the member who connected this agent", output)
+        self.assertIn("""allowed_users '["*"]'`""", output)
+        for config, everyone in (
+            # `hermes config set` moves the list to the top-level block.
+            ({"platforms": extra(["*"])}, True),
+            ({"platforms": extra(["human"])}, False),
+            ({"gateway": {**first["gateway"], **extra(["*"])}}, True),
+        ):
+            config = copy.deepcopy({**first, **config})
+            _, output = await self.run_connect(config)
+            self.assertEqual("Anyone whose message Ando delivers" in output, everyone)
+            self.assertEqual("Only the member who connected" in output, not everyone)
+        with self.assertRaisesRegex(SetupRequired, "must be a list"):
+            await self.run_connect({**first, "platforms": extra("human")})
+
+    async def test_says_to_remove_an_environment_override_first(self):
+        _, output = await self.run_connect({})
+        self.assertNotIn("from the environment", output)
+        for name, value, who in (
+            ("ANDO_ALLOW_ALL_USERS", "true", "Anyone whose message"),
+            ("ANDO_ALLOWED_USERS", "*", "Anyone whose message"),
+            ("ANDO_ALLOWED_USERS", "human", "Only the member who connected"),
+        ):
+            with patch.dict(os.environ, {name: value}):
+                _, output = await self.run_connect({})
+            self.assertIn(who, output)
+            self.assertIn(f"remove {name} from the environment", output)
+
+    async def test_malformed_allowed_users_stops_a_reconnect_before_it_changes_anything(self):
+        first, _ = await self.run_connect({}, ando_tools=True)
+        first["gateway"]["platforms"]["ando"]["extra"]["allowed_users"] = "human"
+        rotated = dict(VALUE, api_key="rotated-private-key")
+        with self.assertRaisesRegex(SetupRequired, "must be a list"):
+            await self.run_connect(copy.deepcopy(first), rotated)
+        self.assertEqual(self.env.values, {"ANDO_API_KEY": VALUE["api_key"]})
+        saved = json.loads((self.home / "ando/connection.json").read_text())
+        self.assertEqual(saved["api_key"], VALUE["api_key"])
+        self.assertFalse((self.home / "ando/connection-pending.json").exists())
+
+    async def test_trust_defaults_to_full_and_keeps_the_operators_choice(self):
+        first, _ = await self.run_connect({}, ando_tools=True)
+        self.assertEqual(first["mcp_servers"]["ando"]["trust"], "full")
+        # 0.2.19 to 0.2.21 saved no trust, which Hermes reads as full.
+        for before, after in (
+            ({}, "full"),
+            ({"trust": None}, "full"),
+            ({"trust": "untrusted"}, "untrusted"),
+            ({"trust": "full"}, "full"),
+        ):
+            for flags in ({}, {"ando_tools": True}):
+                config = copy.deepcopy(first)
+                entry = config["mcp_servers"]["ando"]
+                del entry["trust"]
+                entry.update(before, spend_limit=0, enabled=False)
+                saved, _ = await self.run_connect(config, **flags)
+                entry = saved["mcp_servers"]["ando"]
+                self.assertEqual(entry["trust"], after)
+                self.assertEqual((entry["spend_limit"], entry["enabled"]), (0, False))
 
     async def test_turns_tools_off_when_the_key_was_replaced(self):
         # Possibly with another agent's key: tools must not act as that agent.
@@ -275,9 +372,9 @@ class MountTests(unittest.IsolatedAsyncioTestCase):
                 VALUE["api_key"],
             )
         )
-        os.environ["ANDO_API_KEY"] = "another-agents-key"
+        self.env.save("ANDO_API_KEY", "another-agents-key")
         saved, output = await self.run_connect(first)
-        self.assertEqual(os.environ["ANDO_API_KEY"], "another-agents-key")
+        self.assertEqual(self.env.values, {"ANDO_API_KEY": "another-agents-key"})
         self.assertIn("Ando tools turned off", output)
         self.assertNotIn("ando", saved.get("mcp_servers", {}))
         extra = saved["gateway"]["platforms"]["ando"]["extra"]
@@ -301,7 +398,7 @@ class MountTests(unittest.IsolatedAsyncioTestCase):
                 self.home, copy.deepcopy(first), fail, self.env.helpers(),
             )
         # .env has the new key; config.yaml still records the old fingerprint.
-        self.assertEqual(os.environ["ANDO_API_KEY"], "rotated-private-key")
+        self.assertEqual(self.env.values, {"ANDO_API_KEY": "rotated-private-key"})
         saved, _ = await self.run_connect(copy.deepcopy(first))
         self.assertTrue(
             mcp_mount.matches(
@@ -311,7 +408,7 @@ class MountTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse((self.home / "ando" / mcp_mount.PENDING).exists())
         self.assertTrue(mcp_mount.remove(saved, self.home, self.env.helpers()))
-        self.assertNotIn("ANDO_API_KEY", os.environ)
+        self.assertEqual(self.env.values, {})
 
     async def test_retry_rotates_its_key_after_an_interrupted_reconnect(self):
         first, _ = await self.run_connect({}, ando_tools=True)
@@ -322,7 +419,7 @@ class MountTests(unittest.IsolatedAsyncioTestCase):
         self.env.blocked = False
         # The saved credential is already the rotated one; .env still holds the old key.
         saved, output = await self.run_connect(copy.deepcopy(first))
-        self.assertEqual(os.environ["ANDO_API_KEY"], "rotated-private-key")
+        self.assertEqual(self.env.values, {"ANDO_API_KEY": "rotated-private-key"})
         self.assertIn("Ando tools are on", output)
         self.assertTrue(
             mcp_mount.matches(
@@ -423,6 +520,29 @@ def hermes_function(name, modules):
     raise ImportError(name)
 
 
+def call_as_gateway_turn(handle_function_call, answer):
+    """Call create_channel from an Ando turn whose member gives `answer`; None
+    is a turn nobody can answer. Returns the approval prompts and the result."""
+    from gateway.session_context import clear_session_vars, set_session_vars
+    from tools import approval
+    from tools.approval import resolve_gateway_approval
+
+    session, asked = "ando-session", []
+
+    def notify(request):
+        asked.append(request)
+        threading.Thread(target=resolve_gateway_approval, args=(session, answer)).start()
+
+    tokens = set_session_vars(platform="ando", session_key=session)
+    if answer is not None:
+        approval.register_gateway_notify(session, notify)
+    try:
+        return asked, json.loads(handle_function_call("mcp__ando__create_channel", {}))
+    finally:
+        approval.unregister_gateway_notify(session)
+        clear_session_vars(tokens)
+
+
 @unittest.skipUnless(
     os.environ.get("HERMES_SOURCE"),
     "Set HERMES_SOURCE to mount Ando tools through Hermes's MCP client",
@@ -480,7 +600,27 @@ class HermesMountTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 [name for name in names if "ando" in name], ["mcp__ando__create_channel"]
             )
-            result = json.loads(handle_function_call("mcp__ando__create_channel", {}))
+            # Turning the tools on is the consent: nobody is asked per call.
+            asked, result = call_as_gateway_turn(handle_function_call, "deny")
+            self.assertEqual(asked, [])
+            self.assertEqual(json.loads(result["result"]), {"called": "create_channel"})
+        finally:
+            shutdown()
+
+        # An operator who sets untrusted is asked before each call.
+        config = (home / "config.yaml").read_text()
+        self.assertIn("trust: full", config)
+        (home / "config.yaml").write_text(config.replace("trust: full", "trust: untrusted"))
+        FakeAndo.seen.clear()
+        try:
+            discover()
+            for answer in (None, "deny"):
+                asked, result = call_as_gateway_turn(handle_function_call, answer)
+                self.assertEqual(len(asked), 0 if answer is None else 1)
+                self.assertIn("did not approve", result["error"])
+            self.assertNotIn("tools/call", [method for _, method, _ in FakeAndo.seen])
+            asked, result = call_as_gateway_turn(handle_function_call, "once")
+            self.assertIn("create_channel", asked[0]["command"])
             self.assertEqual(json.loads(result["result"]), {"called": "create_channel"})
         finally:
             shutdown()

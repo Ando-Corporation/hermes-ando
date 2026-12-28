@@ -21,6 +21,7 @@ from .protocol import (
     SetupRequired,
     approval_command,
     is_silent_reply,
+    local_allowed_users,
     lock_acquired,
     parse_send_target,
     release_scoped_lock,
@@ -38,25 +39,6 @@ _answering_approval = contextvars.ContextVar("ando_answering_approval", default=
 # Hermes's background turn inherits this context. Cron and CLI sends do not,
 # including media calls whose metadata carries no scheduled-job marker.
 _reply_owner = contextvars.ContextVar("ando_reply_owner", default=None)
-
-
-def local_allowed_users(extra):
-    """Explicit operator policy, else installer-only for existing profiles.
-
-    New profiles created by `hermes ando connect` save allowed_users: ["*"]
-    so Ando's conversation membership and Notify setting decide who reaches
-    the agent. Profiles where allowed_users was omitted stay installer-only
-    until an operator explicitly widens them.
-    """
-    if os.getenv("ANDO_ALLOW_ALL_USERS", "").lower() in {"1", "true", "yes"}:
-        return ["*"]
-    if "ANDO_ALLOWED_USERS" in os.environ:
-        return [value.strip() for value in os.environ["ANDO_ALLOWED_USERS"].split(",")
-                if value.strip()]
-    values = extra.get("allowed_users", [extra.get("installer_id")])
-    if not isinstance(values, list) or any(not isinstance(v, str) or not v for v in values):
-        raise SetupRequired("Ando allowed_users must be a list of membership IDs")
-    return values
 
 
 def validate_config(config):
