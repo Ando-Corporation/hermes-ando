@@ -10,14 +10,8 @@ import json
 import logging
 
 from .protocol import SetupRequired, mentions_member, message_reference
+from .thread import TOOL_REFUSALS, latest_thread_context, thread_root
 from .transport import ToolError
-
-try:
-    from mcp.shared.exceptions import McpError
-except ImportError:  # pragma: no cover - the MCP SDK ships with Hermes
-    McpError = ToolError
-
-_TOOL_REFUSALS = (ToolError, McpError)
 
 logger = logging.getLogger(__name__)
 
@@ -146,7 +140,7 @@ class InboxRecovery:
             result = await self.transport.call(
                 "get_workspace_member", {"membership_id": author_id}
             )
-        except _TOOL_REFUSALS as exc:
+        except TOOL_REFUSALS as exc:
             logger.debug(
                 "Ando get_workspace_member unavailable for %s (%s); admitting normally",
                 author_id,
@@ -461,65 +455,11 @@ class InboxRecovery:
 
     async def thread_root(self, item):
         """Context for a single-message item: its thread root, when it is a reply."""
-        root_id = item.get("thread_root_message_id")
-        if not root_id or root_id == item["message_id"]:
-            return []
-        root = await self.transport.call("get_message", {"message_id": root_id})
-        root = root.get("data", root)
-        if (
-            root.get("id") != root_id
-            or root.get("conversation_id") != item["conversation_id"]
-            or root.get("content_truncated")
-        ):
-            raise SetupRequired("Ando could not recover the original thread root")
-        return [root]
+        return await thread_root(self.transport, item)
 
     async def rewake_thread_context(self, item):
         """Latest thread context and seen_through watermark for a threaded rewake."""
-        root_id = item.get("thread_root_message_id")
-        if not root_id:
-            return None, None
-        try:
-            result = await self.transport.call(
-                "get_thread_replies",
-                {"message_id": root_id, "latest": True, "limit": 20},
-            )
-        except _TOOL_REFUSALS:
-            return await self.thread_root(item) or None, None
-        data = result.get("data") if isinstance(result.get("data"), dict) else result
-        raw_items = data.get("items") if isinstance(data, dict) else None
-        replies = [
-            entry
-            for entry in (raw_items if isinstance(raw_items, list) else [])
-            if isinstance(entry, dict)
-            and isinstance(entry.get("id"), str)
-            and entry["id"]
-            and (
-                not entry.get("conversation_id")
-                or entry.get("conversation_id") == item["conversation_id"]
-            )
-        ]
-        seen_through = None
-        if replies and replies[-1]["id"] != item["message_id"]:
-            seen_through = replies[-1]["id"]
-        history = []
-        root = result.get("thread_root") if isinstance(result, dict) else None
-        if (
-            isinstance(root, dict)
-            and root.get("id") == root_id
-            and (
-                not root.get("conversation_id")
-                or root.get("conversation_id") == item["conversation_id"]
-            )
-        ):
-            if root_id != item["message_id"]:
-                history.append(root)
-        elif root_id != item["message_id"]:
-            history.extend(await self.thread_root(item))
-        history.extend(
-            reply for reply in replies if reply["id"] != item["message_id"]
-        )
-        return history or None, seen_through
+        return await latest_thread_context(self.transport, item)
 
     async def handle_call_summary(self, item):
         """Answer the asking message again once its Jam summary is ready."""

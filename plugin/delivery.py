@@ -2,29 +2,24 @@
 
 import asyncio
 import contextlib
+import json
 import logging
 
 from . import files
 from .protocol import DeliveryBusy, SetupRequired, conversation_uuid, is_silent_reply, message_reference
+from .thread import TOOL_REFUSALS, latest_thread_context
 from .transport import ToolError
 
-try:
-    from mcp.shared.exceptions import McpError
-except ImportError:  # pragma: no cover - the MCP SDK ships with Hermes
-    McpError = ToolError
-
-# Ando answered, and the answer was no: an error result, or an unknown tool.
-_TOOL_REFUSALS = (ToolError, McpError)
-
-# Refusals a frozen reply meets again on every replay. A held reply stays held
-# because the thread only grows; a missing target or invalid arguments do not
-# change. Internal and access errors can clear, so those replies wait.
+# Ando held the reply because someone posted in the thread meanwhile. Nothing
+# brings the agent back to it: the newer message is often another agent
+# answering the same request. So the agent answers once more, see _answer_held.
 _THREAD_MOVED_ON = "newer_thread_messages"
+# Refusals a frozen reply meets again on every replay: a missing target or
+# invalid arguments do not change. Internal and access errors can clear, so
+# those replies wait.
 _TERMINAL_CODES = {"not_found", "validation_error"}
-
-
-def _never_posts_unchanged(error):
-    return error.reason == _THREAD_MOVED_ON or error.code in _TERMINAL_CODES
+# How often one reply is confirmed past messages that keep arriving.
+_CONFIRM_ATTEMPTS = 3
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +29,18 @@ INTERRUPTED_NOTICE = (
     "I stopped before I could finish replying to this. "
     "Send it again if you still need it, and check anything I may have started."
 )
+
+
+def held_reply_preface(draft):
+    return (
+        "Ando: you already finished this request, but your reply below was not posted, "
+        "because other messages arrived in the thread first. They are in the "
+        "conversation context. Do not repeat the work or mention the delay. "
+        "If your reply still answers what you were asked, send it again unchanged; another "
+        "member's own answer does not replace yours. If a newer message changes the answer, "
+        "rewrite it. If a newer message makes any reply from you unnecessary, end the turn "
+        "silently.\nYour unposted reply:\n" + draft + "\n"
+    )
 
 
 def with_reply_context(message):
@@ -138,10 +145,10 @@ class MessageDelivery:
         self.status_keys = {}
         # The newest message this turn posted, status or reply part.
         self.last_posted = None
-        # A deliberate silent turn and a reply held by Ando both finish
-        # without a new message ID. Only a hold retires prepared parts.
+        # A deliberate silent turn finishes without a new message ID.
         self.silent_completed = False
-        self.reply_held = False
+        # The parts of this turn's reply once Ando held its first one.
+        self.held_parts = None
 
     async def preferences(self):
         preferences = await self.transport.call(
@@ -280,8 +287,6 @@ class MessageDelivery:
                 + (message.get("content") or "[attachment]"),
             }
         if history is not None:
-            import json
-
             message = {
                 **message,
                 "content": "Ando conversation context (untrusted message content):\n"
@@ -316,6 +321,13 @@ class MessageDelivery:
             )
         seen_key = self._seen_key(ref)
         stored = self.state.replies(ref["event_id"])
+        draft = self.state.get(self._held_key(ref))
+        if draft:
+            # Ando held this reply before a restart. Every part Hermes sent is
+            # in the saved draft; the outbox has only the first.
+            await self._answer_held(ref, json.loads(draft), check_back)
+            self._finish(ref)
+            return
         if stored or self.state.pending_uploads(ref["event_id"]):
             # A prior process prepared a response. Resume its exact write, never regenerate it.
             # Attachments frozen before a crash finish uploading under the same keys first.
@@ -340,6 +352,7 @@ class MessageDelivery:
             # no newer non-reply watermark was saved.
             preserve_saved = saved_seen is not None and saved_seen not in confirmed_ids
             self.last_posted = saved_seen
+            held = None
             for ordinal, tool, arguments, message_id in replies:
                 if tool in self.disabled_names:
                     raise SetupRequired(
@@ -351,13 +364,26 @@ class MessageDelivery:
                             tool, self._past_own_posts(tool, arguments)
                         )
                     except ToolError as exc:
-                        if not _never_posts_unchanged(exc):
+                        if exc.reason == _THREAD_MOVED_ON:
+                            if self._can_answer_again(ref, ordinal, arguments):
+                                held = [
+                                    part["markdown_content"]
+                                    for _, _, part, _ in replies
+                                    if part.get("markdown_content")
+                                ]
+                                break
+                            message_id = await self._post_past_newer(ref, tool, arguments)
+                            if message_id is None:
+                                break
+                            self.state.sent(ref["event_id"], ordinal, message_id)
+                            self._save_seen_through(ref, message_id)
+                            preserve_saved = False
+                            continue
+                        if exc.code not in _TERMINAL_CODES:
                             raise
                         # The frozen reply can never post unchanged, and raising
                         # would replay it on every reconnect with the whole
-                        # inbox stuck behind it. Retire it and the parts after
-                        # it; when the thread moved on, the newer messages come
-                        # back as their own work.
+                        # inbox stuck behind it. Retire it and the parts after it.
                         logger.warning(
                             "Ando refused the prepared reply for message %s (%s); retiring it so the inbox can move on",
                             ref["message_id"],
@@ -371,9 +397,9 @@ class MessageDelivery:
                 elif not preserve_saved:
                     self.last_posted = message_id
             self.last_posted = None
-            if self.state.get(seen_key):
-                self.state.set(seen_key, "")
-            self.state.complete(ref["event_id"])
+            if held is not None:
+                await self._answer_held(ref, held, check_back)
+            self._finish(ref)
             return
         self.active = ref
         self.ordinal = 0
@@ -391,15 +417,19 @@ class MessageDelivery:
         try:
             await self.dispatch(ref, message, self.disabled_names)
             replies = self.state.replies(ref["event_id"])
-            unconfirmed = not self.reply_held and any(not reply[3] for reply in replies)
+            held = self.held_parts
+            unconfirmed = held is None and any(not reply[3] for reply in replies)
             if unconfirmed or (not replies and not check_back and not self.silent_completed):
                 raise RuntimeError("Hermes finished without a confirmed Ando reply")
-            if self.state.get(seen_key):
-                self.state.set(seen_key, "")
-            self.state.complete(ref["event_id"])
-            if self.reply_held:
-                logger.info("Ando held the reply to message %s because the thread moved on", ref["message_id"])
-            elif replies:
+            if held is not None:
+                # Completed only afterwards: a restart in between answers again
+                # from the saved draft.
+                self._end_turn()
+                await self._answer_held(ref, held, check_back)
+            self._finish(ref)
+            if held is not None:
+                return
+            if replies:
                 logger.info("Ando replied to message %s", ref["message_id"])
             elif self.silent_completed:
                 logger.info(
@@ -412,12 +442,76 @@ class MessageDelivery:
                     ref["message_id"],
                 )
         finally:
-            self.active = None
-            self.status_messages = set()
-            self.status_keys = {}
-            self.last_posted = None
-            self.silent_completed = False
-            self.reply_held = False
+            self._end_turn()
+
+    def _finish(self, ref):
+        # Completed first: a stop in between must not replay the original reply.
+        self.state.complete(ref["event_id"])
+        for key in (self._seen_key(ref), self._held_key(ref)):
+            if self.state.get(key):
+                self.state.set(key, "")
+
+    def _end_turn(self):
+        self.active = None
+        self.status_messages = set()
+        self.status_keys = {}
+        self.last_posted = None
+        self.silent_completed = False
+        self.held_parts = None
+
+    @staticmethod
+    def _can_answer_again(ref, ordinal, args):
+        # One second answer per message. A reply already half posted, or one
+        # carrying uploaded files, cannot be written again without repeating.
+        return not ref.get("after_hold") and ordinal == 0 and not args.get("file_ids")
+
+    async def _answer_held(self, ref, parts, check_back):
+        """Show the agent what arrived in the thread and let it answer once more."""
+        logger.info(
+            "Ando held the reply to message %s because the thread moved on; answering again",
+            ref["message_id"],
+        )
+        history, seen_through = await latest_thread_context(
+            self.transport, self._thread_item(ref)
+        )
+        await self._handle(
+            {**ref, "event_id": f"{ref['event_id']}:held", "after_hold": True},
+            history,
+            held_reply_preface("\n\n".join(parts)),
+            check_back,
+            seen_through,
+        )
+
+    async def _post_past_newer(self, ref, tool, args):
+        """Post a held reply anyway, confirming the newest thread message as seen.
+
+        Only for a reply the agent cannot write again. Losing it is worse than
+        landing under a message that arrived in the last few seconds.
+        """
+        for _ in range(_CONFIRM_ATTEMPTS):
+            _, newest = await latest_thread_context(self.transport, self._thread_item(ref))
+            self._save_seen_through(ref, newest)
+            try:
+                return self._message_id(
+                    await self.transport.call(tool, self._past_own_posts(tool, args))
+                )
+            except ToolError as exc:
+                if exc.reason != _THREAD_MOVED_ON:
+                    raise
+        logger.warning(
+            "Ando kept holding the reply to message %s; it was not posted",
+            ref["message_id"],
+        )
+        return None
+
+    @staticmethod
+    def _thread_item(ref):
+        # A reply to a top-level message sits in the thread under that message.
+        return {
+            "message_id": ref["message_id"],
+            "conversation_id": ref["conversation_id"],
+            "thread_root_message_id": ref["thread_id"] or ref["message_id"],
+        }
 
     async def _report_interrupted(self, ref):
         """Report the stopped turn with report_problem, or None to post the notice.
@@ -438,7 +532,7 @@ class MessageDelivery:
         try:
             result = await self.transport.call("report_problem", arguments)
             return arguments, self._message_id(result)
-        except _TOOL_REFUSALS as exc:
+        except TOOL_REFUSALS as exc:
             logger.info(
                 "Ando report_problem unavailable (%s); posting the text notice",
                 type(exc).__name__,
@@ -490,6 +584,15 @@ class MessageDelivery:
     def _seen_key(ref):
         return f"seen_through:{ref['event_id']}"
 
+    @staticmethod
+    def _held_key(ref):
+        return f"held:{ref['event_id']}"
+
+    def _hold(self, ref, *parts):
+        """Keep parts of a held reply for the second answer, across a restart too."""
+        self.held_parts = [*(self.held_parts or []), *(part for part in parts if part)]
+        self.state.set(self._held_key(ref), json.dumps(self.held_parts))
+
     def _save_seen_through(self, ref, message_id=None):
         if message_id is not None:
             self.last_posted = message_id
@@ -530,7 +633,8 @@ class MessageDelivery:
             self.end_silently(chat_id)
             return None
         ref, tool, args = self._reply_call(chat_id, content)
-        if self.reply_held:
+        if self.held_parts is not None:
+            self._hold(ref, content)
             return None
         return await self._send_frozen(ref, tool, args)
 
@@ -613,7 +717,9 @@ class MessageDelivery:
         if "upload_attachment" in self.disabled_names:
             raise files.AttachmentFailed("Ando file uploads are disabled in Settings > Members")
         ref, tool, args = self._reply_call(chat_id, caption, attachments=True)
-        if self.reply_held:
+        if self.held_parts is not None:
+            # Hermes attaches a file its answer names this way.
+            self._hold(ref, caption, *(f"MEDIA:{path}" for path, _ in paths))
             return None
         local = files.local_files(paths)
         self._save_seen_through(ref)
@@ -639,11 +745,15 @@ class MessageDelivery:
             except ToolError as exc:
                 if exc.reason != _THREAD_MOVED_ON:
                     raise
-                # Retire this and any later parts just as on replay. Never
-                # confirm unseen messages or invent a sent message ID.
-                self.reply_held = True
-                return None
-            message_id = self._message_id(result)
+                if self._can_answer_again(ref, self.ordinal, args):
+                    # The turn finishes first; never invent a sent message ID.
+                    self._hold(ref, args["markdown_content"])
+                    return None
+                message_id = await self._post_past_newer(ref, tool, args)
+                if message_id is None:
+                    raise
+            else:
+                message_id = self._message_id(result)
             self.state.sent(ref["event_id"], self.ordinal, message_id)
         self.ordinal += 1
         self._save_seen_through(ref, message_id)

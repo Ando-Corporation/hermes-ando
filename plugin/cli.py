@@ -28,7 +28,7 @@ from .protocol import (
     verify_workspace_info,
 )
 from .state import loaded_receiver_version
-from .transport import CLIENT_INFO, AndoTransport
+from .transport import CLIENT_INFO, AndoTransport, ToolError, workspace_not_open
 
 
 def profile_home():
@@ -219,12 +219,21 @@ async def connect(args, home, config, save_config, env=None):
         verify_identity(
             identity, connection["workspace_id"], connection["agent_membership_id"]
         )
-        workspace = await transport.call("get_workspace_info", {})
-        verify_workspace_info(
-            workspace,
-            connection["workspace_id"],
-            connection["connected_by_membership_id"],
-        )
+        workspace_open = True
+        try:
+            workspace = await transport.call("get_workspace_info", {})
+        except ToolError as exc:
+            if not workspace_not_open(exc):
+                raise
+            # Saved now so the gateway can start receiving by itself later. It
+            # makes this same installer check before it receives anything.
+            workspace_open = False
+        else:
+            verify_workspace_info(
+                workspace,
+                connection["workspace_id"],
+                connection["connected_by_membership_id"],
+            )
     if importing:
         private_write(path, connection)
     pending.unlink(missing_ok=True)
@@ -268,16 +277,26 @@ async def connect(args, home, config, save_config, env=None):
     warning = mcp_mount.apply(config, connection, ando_tools, home, env)
     save_config(config)
     mcp_mount.settle(home)
-    print(
-        "Ando identity verified. Start or restart the existing Hermes gateway. Receiving is not yet verified."
-    )
+    if workspace_open:
+        print(
+            "Ando identity verified. Start or restart the existing Hermes gateway. Receiving is not yet verified."
+        )
+    else:
+        print(
+            "Ando identity verified and connection saved. This workspace is still being "
+            "set up in Ando, so receiving waits for it to open. Start or restart the "
+            "existing Hermes gateway and keep it running: it keeps retrying and usually "
+            "starts receiving within about five minutes of the workspace opening. Do not "
+            "redeem another invitation or run connect again."
+        )
     print_allowed_users(config, connection["connected_by_membership_id"])
     if warning:
         print(warning)
     else:
         print_ando_tools(config, ando_tools)
     print(
-        "Complete the invitation's introduction once, then verify a fresh DM and follow-up while Hermes is idle."
+        ("" if workspace_open else "After the workspace opens: ")
+        + "Complete the invitation's introduction once, then verify a fresh DM and follow-up while Hermes is idle."
     )
     # Let the bot follow the same server-issued orientation/introduction without
     # ever echoing the redemption credential or invitation code.
@@ -400,16 +419,27 @@ async def receiving_test(args, config, connection, *, socket_connect=None):
             connection["agent_membership_id"],
         )
         report(True, "Ando accepts this agent's credential")
-        workspace = await transport.call("get_workspace_info", {})
-        receiving = workspace.get("delivery", {}).get("receiving") or {}
+        try:
+            workspace = await transport.call("get_workspace_info", {})
+        except ToolError as exc:
+            if not workspace_not_open(exc):
+                raise
+            workspace = None
+            report(
+                False,
+                "This workspace is still being set up in Ando. The connection is saved; "
+                "keep the gateway running and run this test again after the workspace opens",
+            )
+        receiving = (workspace or {}).get("delivery", {}).get("receiving") or {}
         extra = configured_identity(config)
-        report(
-            not (
-                extra.get("credential_mode") == "invitation"
-                and receiving.get("configured_method") == "https"
-            ),
-            "Ando sends this agent's messages over WebSocket, not to another HTTPS receiver",
-        )
+        if workspace is not None:
+            report(
+                not (
+                    extra.get("credential_mode") == "invitation"
+                    and receiving.get("configured_method") == "https"
+                ),
+                "Ando sends this agent's messages over WebSocket, not to another HTTPS receiver",
+            )
         waiting = unsupported = 0
         for scope in ("direct", "updates"):
             args_ = {"scope": scope, "limit": 100}
@@ -476,15 +506,17 @@ async def receiving_test(args, config, connection, *, socket_connect=None):
             report(not args.wait, "--wait needs the gateway stopped")
         else:
             try:
-                ticket = await transport.ticket(None)
-                async with (socket_connect or websocket_connect)(
-                    ticket["url"],
-                    subprotocols=[PROTOCOL],
-                    max_size=512 * 1024,
-                    open_timeout=30,
-                    close_timeout=10,
-                ) as socket:
-                    await realtime_check(socket, connection, args.wait, report)
+                # Ando refuses Realtime until the workspace opens.
+                if workspace is not None:
+                    ticket = await transport.ticket(None)
+                    async with (socket_connect or websocket_connect)(
+                        ticket["url"],
+                        subprotocols=[PROTOCOL],
+                        max_size=512 * 1024,
+                        open_timeout=30,
+                        close_timeout=10,
+                    ) as socket:
+                        await realtime_check(socket, connection, args.wait, report)
             finally:
                 release_scoped_lock("ando", key)
     if failures:

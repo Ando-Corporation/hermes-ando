@@ -29,9 +29,18 @@ from .protocol import (
     verify_workspace_info,
 )
 from .state import DeliveryState, receiver_marker
-from .transport import CLIENT_INFO, AndoTransport, listen, receive_inbox
+from .transport import (
+    CLIENT_INFO,
+    AndoTransport,
+    listen,
+    receive_inbox,
+    workspace_not_open,
+)
 
 logger = logging.getLogger(__name__)
+
+# How long a new turn waits for the previous one in its session to wind down.
+_SESSION_RELEASE_SECONDS = 30
 
 # Set while Hermes answers an approval reply, so its confirmation is posted as
 # a status line rather than becoming part of the blocked turn's reply.
@@ -247,11 +256,18 @@ class AndoAdapter(BasePlatformAdapter):
                     if not self._ready.done():
                         self._ready.set_exception(permanent)
                     return
-                logger.warning(
-                    "Ando disconnected; retrying in %s seconds (%s)",
-                    delay,
-                    type(exc).__name__,
-                )
+                if workspace_not_open(exc):
+                    logger.info(
+                        "Ando workspace is still being set up; receiving starts "
+                        "after it opens (retrying in %s seconds)",
+                        delay,
+                    )
+                else:
+                    logger.warning(
+                        "Ando disconnected; retrying in %s seconds (%s)",
+                        delay,
+                        type(exc).__name__,
+                    )
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 60)
 
@@ -379,6 +395,12 @@ class AndoAdapter(BasePlatformAdapter):
         # before it adds warnings, runtime footers or synthesized speech.
         if hasattr(event, "reply_expected"):
             event.reply_expected = False
+        # Hermes reports a turn complete shortly before it frees the session. A
+        # second answer starting in between would be queued into the old turn's
+        # context, where its reply no longer counts as this event's.
+        previous = self._session_tasks.get(self._event_session_key(event))
+        if previous is not None and not previous.done():
+            await asyncio.wait({previous}, timeout=_SESSION_RELEASE_SECONDS)
         self._completion = asyncio.get_running_loop().create_future()
         owner_token = _reply_owner.set((self, ref["event_id"]))
         try:

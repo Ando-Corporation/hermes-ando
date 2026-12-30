@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from plugin.cli import connect, execute, receiving_test, run
 from plugin.connection import read_connection, private_write
 from plugin.protocol import SetupRequired, lock_acquired
-from plugin.transport import CLIENT_INFO
+from plugin.transport import CLIENT_INFO, ToolError
 from test_invitation import VALUE
 
 
@@ -48,6 +48,59 @@ class Transport:
                 "workspace_membership_id": VALUE["connected_by_membership_id"]
             },
         }
+
+
+def refusing(base, code, reason):
+    """A transport whose credential works but whose workspace check is refused."""
+
+    class Refusing(base):
+        async def call(self, name, args):
+            if name == "get_workspace_info":
+                raise ToolError("Ando get_workspace_info failed", code, reason)
+            return await super().call(name, args)
+
+    return Refusing
+
+
+class WorkspaceSetupTests(unittest.IsolatedAsyncioTestCase):
+    async def connect_with(self, transport):
+        with tempfile.TemporaryDirectory() as directory:
+            home, saved, output = Path(directory), [], io.StringIO()
+            error = None
+            with (
+                patch("plugin.cli.preflight"),
+                patch("plugin.cli.AndoTransport", transport),
+                patch("sys.stdin", io.StringIO(json.dumps(VALUE))),
+                redirect_stdout(output),
+            ):
+                try:
+                    await connect(
+                        SimpleNamespace(invite_stdin=False, credential_stdin=True, name=None),
+                        home, {}, lambda value: saved.append(copy.deepcopy(value)),
+                    )
+                except ToolError as exc:
+                    error = exc
+            stored = read_connection(home / "ando/connection.json")
+        return saved, output.getvalue(), error, stored
+
+    async def test_connect_finishes_while_the_workspace_is_still_being_set_up(self):
+        saved, output, error, stored = await self.connect_with(
+            refusing(Transport, "forbidden", "team_setup_required")
+        )
+        self.assertIsNone(error)
+        ando = saved[0]["gateway"]["platforms"]["ando"]
+        self.assertTrue(ando["enabled"])
+        self.assertEqual(ando["extra"]["installer_id"], VALUE["connected_by_membership_id"])
+        self.assertEqual(stored["api_key"], VALUE["api_key"])
+        self.assertIn("still being set up in Ando", output)
+        self.assertIn("After the workspace opens: Complete the invitation's", output)
+        self.assertNotIn(VALUE["api_key"], output)
+
+    async def test_connect_still_fails_on_any_other_workspace_refusal(self):
+        for code, reason in (("forbidden", None), ("temporarily_unavailable", "overloaded")):
+            saved, _, error, _ = await self.connect_with(refusing(Transport, code, reason))
+            self.assertEqual(error.code, code)
+            self.assertEqual(saved, [])
 
 
 class ReplyOnlySetupTests(unittest.IsolatedAsyncioTestCase):
@@ -431,6 +484,16 @@ class ReceivingTestCommand(unittest.IsolatedAsyncioTestCase):
         output, code, _ = await self.run_test(Socket([{"type": "hello"}]))
         self.assertEqual(code, 1)
         self.assertIn("✗ Ando sends this agent's messages over WebSocket", output)
+
+    async def test_reports_a_workspace_that_has_not_opened(self):
+        held = refusing(TestTransport, "forbidden", "team_setup_required")
+        held.ticket = AsyncMock(side_effect=AssertionError("Ando refuses this ticket"))
+        with patch(f"{__name__}.TestTransport", held):
+            output, code, release = await self.run_test(Socket([]))
+        self.assertEqual(code, 1)
+        self.assertIn("✗ This workspace is still being set up in Ando", output)
+        self.assertNotIn("over WebSocket", output)
+        release.assert_called_once()
 
     async def run_against_gateway(self, loaded, *, recorded_by=1):
         with tempfile.TemporaryDirectory() as directory:

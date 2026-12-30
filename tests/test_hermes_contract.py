@@ -393,6 +393,44 @@ class HermesContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(writes[0][0], "reply_to_message")
         self.assertTrue(self.state.completed("event-1"))
 
+    async def test_a_held_reply_gets_a_second_hermes_turn_in_the_same_session(self):
+        from plugin.transport import ToolError
+
+        original = self.transport.call
+        incoming_events = []
+
+        async def another_agent_answered_first(name, args):
+            if name == "get_thread_replies":
+                return {"items": [{"id": "newer-1", "content": "Their status"}]}
+            if (
+                name == "reply_to_message"
+                and args.get("seen_through_message_id") != "newer-1"
+            ):
+                self.transport.calls.append((name, args))
+                raise ToolError("Held", "conflict", "newer_thread_messages")
+            return await original(name, args)
+
+        async def handler(incoming):
+            incoming_events.append(incoming)
+            return f"Answer {len(incoming_events)}"
+
+        self.transport.call = another_agent_answered_first
+        self.adapter.set_message_handler(handler)
+        await asyncio.wait_for(self.adapter._delivery.handle(event(thread="root")), 5)
+        first, second = incoming_events
+        self.assertEqual(
+            self.adapter._event_session_key(first), self.adapter._event_session_key(second)
+        )
+        self.assertNotEqual(first.message_id, second.message_id)
+        self.assertIn("Their status", second.text)
+        self.assertIn("Answer 1", second.text)
+        self.assertEqual(
+            [args["markdown_content"] for name, args in self.transport.calls
+             if name in {"reply_to_message", "send_message"}],
+            ["Answer 1", "Answer 2"],
+        )
+        self.assertTrue(self.state.completed("event-1"))
+
     async def test_followups_share_session_and_other_threads_stay_isolated(self):
         keys = []
 

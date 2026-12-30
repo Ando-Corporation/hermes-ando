@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from plugin.delivery import MessageDelivery
+from plugin.delivery import INTERRUPTED_NOTICE, MessageDelivery
 from plugin.protocol import (
     SetupRequired,
     verify_identity,
@@ -443,49 +443,223 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(finals[1]["seen_through_message_id"], "approval-1")
         self.assertTrue(self.state.completed("event-1"))
 
-    def hold_first_reply(self):
+    def thread_moves_on(self, times=1):
+        """Another member posts before each of the next replies; Ando holds
+        them until the reply names that member's message as seen."""
         original = self.transport.call
+        thread = []
 
-        async def thread_moved_on(name, args):
-            if name == "reply_to_message" and args["message_id"] == "message-1":
+        async def call(name, args):
+            if name == "get_thread_replies":
                 self.transport.calls.append((name, copy.deepcopy(args)))
-                raise ToolError("Held", "conflict", "newer_thread_messages")
+                return {
+                    "items": [
+                        {"id": message_id, "content": f"Posted {message_id}"}
+                        for message_id in thread
+                    ]
+                }
+            if name == "reply_to_message":
+                if len(thread) < times:
+                    thread.append(f"newer-{len(thread) + 1}")
+                if thread and args.get("seen_through_message_id") != thread[-1]:
+                    self.transport.calls.append((name, copy.deepcopy(args)))
+                    raise ToolError("Held", "conflict", "newer_thread_messages")
             return await original(name, args)
 
-        self.transport.call = thread_moved_on
+        self.transport.call = call
 
-    async def test_held_reply_retires_the_remaining_parts_without_reconnecting(self):
+    def replies_sent(self):
+        return [
+            (args["markdown_content"], args.get("seen_through_message_id"))
+            for name, args in self.transport.calls
+            if name == "reply_to_message"
+        ]
+
+    def recording(self, *answers):
+        """A Hermes that gives one list of reply parts per turn."""
+        prompts = []
+
         async def dispatch(ref, message, disabled):
-            chat = delivery.chat_id(ref)
-            await delivery.send(chat, "First part")
-            if ref["message_id"] == "message-1":
-                await delivery.send(chat, "Second part")
-                await delivery.send_files(chat, [("must-not-upload.txt", None)])
+            prompts.append(message["content"])
+            for part in answers[len(prompts) - 1]:
+                await delivery.send(delivery.chat_id(ref), part)
 
-        self.hold_first_reply()
         delivery = self.delivery(dispatch)
+        return delivery, prompts
+
+    def restart(self):
+        self.state.close()
+        self.state = DeliveryState(self.path, "workspace", "agent")
+
+    async def test_a_held_reply_is_answered_again_with_the_newer_messages(self):
+        # Several agents asked at once: whoever posts first gets the others
+        # held, and no later wake brings those back.
+        self.thread_moves_on()
+        delivery, prompts = self.recording(["My status", "Second part"], ["My status, again"])
         await delivery.handle(event(thread="root"))
-        self.assertTrue(self.state.completed("event-1"))
-        self.assertIsNone(self.state.replies("event-1")[0][3])
-        await delivery.handle(event(thread="root"))
-        await delivery.handle(event("event-2", "message-2", thread="root"))
         self.assertEqual(
-            [(name, args.get("message_id")) for name, args in self.transport.calls
-             if name in {"reply_to_message", "send_message", "upload_attachment"}],
-            [("reply_to_message", "message-1"), ("reply_to_message", "message-2")],
+            self.replies_sent(), [("My status", None), ("My status, again", "newer-1")]
+        )
+        self.assertIn("Posted newer-1", prompts[1])
+        self.assertIn("My status\n\nSecond part", prompts[1])
+        self.assertIn("Hello", prompts[1])
+        self.assertTrue(self.state.completed("event-1"))
+        await delivery.handle(event(thread="root"))
+        self.assertEqual(len(prompts), 2)
+
+    async def test_a_top_level_message_with_a_newer_reply_is_answered_again(self):
+        self.thread_moves_on()
+        delivery, _ = self.recording(["First"], ["Second"])
+        await delivery.handle(event())
+        self.assertEqual(self.replies_sent()[-1], ("Second", "newer-1"))
+        self.assertIn(
+            ("get_thread_replies", {"message_id": "message-1", "latest": True, "limit": 20}),
+            self.transport.calls,
         )
 
-    async def test_a_refused_prepared_reply_is_retired_not_replayed_forever(self):
-        # A reply Ando holds because the thread moved on is refused the same
-        # way on every replay. Raising would stop the inbox at this item on
-        # every reconnect, so the replay retires it and later work proceeds.
+    async def test_a_second_answer_held_too_is_posted(self):
+        self.thread_moves_on(times=2)
+        delivery, prompts = self.recording(["First"], ["Second"])
+        await delivery.handle(event(thread="root"))
+        self.assertEqual(
+            self.replies_sent(),
+            [("First", None), ("Second", "newer-1"), ("Second", "newer-2")],
+        )
+        self.assertEqual(len(prompts), 2)
+        self.assertTrue(self.state.completed("event-1"))
+
+    async def test_a_thread_that_never_settles_gives_up_without_blocking_the_inbox(self):
+        self.thread_moves_on(times=100)
+        delivery, prompts = self.recording(["First"], ["Second"])
+        with self.assertRaises(ToolError):
+            await delivery.handle(event(thread="root"))
+        self.restart()
+        await self.delivery().handle(event(thread="root"))
+        self.assertEqual(len(prompts), 2)
+        self.assertTrue(self.state.completed("event-1"))
+
+    async def test_the_second_answer_may_stay_silent(self):
+        self.thread_moves_on()
+        delivery, _ = self.recording(["First"], ["NO_REPLY"])
+        await delivery.handle(event(thread="root"))
+        self.assertEqual(self.replies_sent(), [("First", None)])
+        self.assertTrue(self.state.completed("event-1"))
+
+    async def test_a_later_part_held_after_the_first_posted_still_posts(self):
+        delivery, prompts = self.recording(["Part one", "Part two"])
+        send = delivery.send
+
+        async def newer_after_part_one(chat_id, content):
+            result = await send(chat_id, content)
+            if content == "Part one":
+                self.thread_moves_on()
+            return result
+
+        delivery.send = newer_after_part_one
+        await delivery.handle(event(thread="root"))
+        self.assertEqual(
+            self.replies_sent(),
+            [("Part one", None), ("Part two", "reply-1"), ("Part two", "newer-1")],
+        )
+        self.assertEqual(len(prompts), 1)
+        self.assertTrue(self.state.completed("event-1"))
+
+    async def test_files_sent_after_a_held_text_reach_the_second_answer(self):
+        prompts = []
+
+        async def dispatch(ref, message, disabled):
+            prompts.append(message["content"])
+            chat = delivery.chat_id(ref)
+            await delivery.send(chat, "Report")
+            if len(prompts) == 1:
+                await delivery.send_files(chat, [("/tmp/report.pdf", None)], "Chart")
+
+        self.thread_moves_on()
+        delivery = self.delivery(dispatch)
+        await delivery.handle(event(thread="root"))
+        self.assertIn("Report\n\nChart\n\nMEDIA:/tmp/report.pdf", prompts[1])
+        self.assertNotIn("upload_attachment", [name for name, _ in self.transport.calls])
+
+    async def test_a_prepared_reply_held_after_a_restart_is_answered_again(self):
         self.transport.fail_send = True
         with self.assertRaises(OSError):
             await self.delivery().handle(event(thread="root"))
         self.transport.fail_send = False
-        self.hold_first_reply()
-        self.state.close()
-        self.state = DeliveryState(self.path, "workspace", "agent")
+        self.thread_moves_on()
+        self.restart()
+        delivery, prompts = self.recording(["Hello again"])
+        await delivery.handle(event(thread="root"))
+        self.assertIn("Hello back", prompts[0])
+        self.assertEqual(self.replies_sent()[-1], ("Hello again", "newer-1"))
+        self.assertTrue(self.state.completed("event-1"))
+
+    async def test_every_held_part_survives_a_restart_before_the_second_answer(self):
+        async def dispatch(ref, message, disabled):
+            chat = delivery.chat_id(ref)
+            await delivery.send(chat, "Report")
+            await delivery.send(chat, "Second part")
+            await delivery.send_files(chat, [("/tmp/report.pdf", None)], "Chart")
+
+        self.thread_moves_on()
+        working = self.transport.call
+
+        async def thread_unreadable(name, args):
+            if name == "get_thread_replies":
+                raise OSError("disconnected")
+            return await working(name, args)
+
+        self.transport.call = thread_unreadable
+        delivery = self.delivery(dispatch)
+        with self.assertRaises(OSError):
+            await delivery.handle(event(thread="root"))
+        self.assertFalse(self.state.completed("event-1"))
+        self.transport.call = working
+        self.restart()
+        delivery, prompts = self.recording(["Report again"])
+        await delivery.handle(event(thread="root"))
+        self.assertIn(
+            "Report\n\nSecond part\n\nChart\n\nMEDIA:/tmp/report.pdf", prompts[0]
+        )
+        self.assertEqual(
+            self.replies_sent(), [("Report", None), ("Report again", "newer-1")]
+        )
+        self.assertTrue(self.state.completed("event-1"))
+
+    async def test_a_restart_during_the_second_answer_does_not_run_it_twice(self):
+        self.thread_moves_on()
+
+        async def dispatch(ref, message, disabled):
+            if ref["event_id"] == "event-1:held":
+                raise OSError("gateway stopped")
+            await delivery.send(delivery.chat_id(ref), "First")
+
+        delivery = self.delivery(dispatch)
+        with self.assertRaises(OSError):
+            await delivery.handle(event(thread="root"))
+        self.assertFalse(self.state.completed("event-1"))
+        self.restart()
+        await self.delivery().handle(event(thread="root"))
+        self.assertEqual(self.dispatch_count, 0)
+        self.assertEqual(self.replies_sent()[-1], (INTERRUPTED_NOTICE, "newer-1"))
+        self.assertTrue(self.state.completed("event-1"))
+
+    async def test_a_refused_prepared_reply_is_retired_not_replayed_forever(self):
+        # A reply to a deleted message is refused the same way on every replay.
+        # Raising would stop the inbox at this item on every reconnect.
+        self.transport.fail_send = True
+        with self.assertRaises(OSError):
+            await self.delivery().handle(event(thread="root"))
+        self.transport.fail_send = False
+        original = self.transport.call
+
+        async def target_gone(name, args):
+            if name == "reply_to_message" and args["message_id"] == "message-1":
+                self.transport.calls.append((name, copy.deepcopy(args)))
+                raise ToolError("Gone", "not_found")
+            return await original(name, args)
+
+        self.transport.call = target_gone
+        self.restart()
         await self.delivery().handle(event(thread="root"))
         self.assertTrue(self.state.completed("event-1"))
         await self.delivery().handle(event(thread="root"))
