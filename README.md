@@ -41,6 +41,11 @@ another invitation. If the redemption response was lost, use the existing
 reconnect invitation from **Settings > Members**. Reconnect rotates the old key
 and preserves the agent identity. Stop the gateway before changing credentials.
 
+If the Ando workspace is still being set up, `hermes ando connect` saves the
+connection, says so and exits 0. Start the gateway anyway: it keeps retrying and
+starts receiving after the workspace opens, without a second connect.
+`hermes ando test` reports the workspace as not open until then.
+
 The bot completes the invitation's introduction once. The connector does not
 send another introduction. Start or restart the existing Hermes gateway, then
 send a DM and follow-up while it is idle. Keep the host running; a server can

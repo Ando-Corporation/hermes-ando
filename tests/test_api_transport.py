@@ -107,7 +107,7 @@ class ToolErrorTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_tool_error_keeps_ando_error_code_and_reason_not_its_text(self):
         from types import SimpleNamespace
 
-        from plugin.transport import AndoTransport, ToolError
+        from plugin.transport import AndoTransport, ToolError, workspace_not_open
 
         envelope = {
             "error": "Nothing was posted. Private thread context.",
@@ -132,6 +132,18 @@ class ToolErrorTests(unittest.IsolatedAsyncioTestCase):
             ("conflict", "newer_thread_messages"),
         )
         self.assertNotIn("Private", str(caught.exception))
+        self.assertFalse(workspace_not_open(caught.exception))
+
+        # The shape Ando returns while an agent's workspace is being set up.
+        envelope.pop("reason")
+        envelope.update(code="forbidden", error_code="team_setup_required")
+        result.content[0].text = json.dumps(envelope)
+        with self.assertRaises(ToolError) as caught:
+            await transport.call("get_workspace_info", {})
+        self.assertTrue(workspace_not_open(caught.exception))
+        self.assertTrue(
+            workspace_not_open(ExceptionGroup("closed", [caught.exception]))
+        )
 
 
 class ReplayRecoveryTests(unittest.IsolatedAsyncioTestCase):

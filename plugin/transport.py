@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 # What every connection names itself on MCP initialize; Ando compares it with
 # the published release to tell the installer when to update (plugin.yaml).
-CLIENT_INFO = {"name": "Ando Hermes", "version": "0.2.22"}
+CLIENT_INFO = {"name": "Ando Hermes", "version": "0.2.23"}
 
 # Realtime wakes the agent for its DMs and mentions, and every new socket
 # (at least every 15 minutes) sweeps the inbox, so this reconcile only catches
@@ -46,6 +46,17 @@ class ToolError(RuntimeError):
         self.reason = reason
 
 
+def workspace_not_open(exc):
+    """Whether Ando accepted the credential but its workspace is still being set up.
+
+    The refusal ends by itself when the workspace opens. TaskGroup errors may
+    wrap it.
+    """
+    if isinstance(exc, ToolError):
+        return exc.reason == "team_setup_required"
+    return any(workspace_not_open(child) for child in getattr(exc, "exceptions", []))
+
+
 def _error_identifiers(result):
     envelope = getattr(
         result, "structured_content", getattr(result, "structuredContent", None)
@@ -63,7 +74,9 @@ def _error_identifiers(result):
                     break
     if envelope is None:
         return None, None
-    code, reason = envelope.get("code"), envelope.get("reason")
+    code = envelope.get("code")
+    # Some refusals, such as the workspace setup hold, name theirs error_code.
+    reason = envelope.get("reason") or envelope.get("error_code")
     return (
         code if isinstance(code, str) else None,
         reason if isinstance(reason, str) else None,

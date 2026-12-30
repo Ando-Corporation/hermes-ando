@@ -166,6 +166,87 @@ class AdapterReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(adapter.fatal_errors[0][0], "setup_required")
         self.assertIn("different agent", adapter.fatal_errors[0][1])
 
+    async def test_receiving_starts_by_itself_once_the_workspace_opens(self):
+        from contextlib import asynccontextmanager
+
+        from plugin.transport import ToolError
+
+        checks = []
+        opens_after = 2
+
+        class Transport:
+            connection = {"receiver_id": "receiver"}
+
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            @asynccontextmanager
+            async def connected(self):
+                yield self
+
+            async def call(self, name, _arguments):
+                if name == "get_current_identity":
+                    return {"identity": {
+                        "identity_type": "agent",
+                        "workspace_id": "workspace",
+                        "workspace_membership_id": "agent",
+                    }}
+                checks.append(name)
+                if len(checks) <= opens_after:
+                    raise ToolError("refused", "forbidden", "team_setup_required")
+                return {
+                    "workspace": {"workspace_id": "workspace"},
+                    "installed_by": {"workspace_membership_id": "human"},
+                }
+
+        async def receive(_transport, _state, _recovery, on_connected):
+            on_connected()
+            await asyncio.Event().wait()
+
+        real_sleep, real_wait_for = asyncio.sleep, asyncio.wait_for
+        with tempfile.TemporaryDirectory() as tmp:
+            stubs = _stub_hermes_modules(
+                Path(tmp), acquire_lock=lambda *_args: True, release_lock=lambda *_args: None
+            )
+            with patch.dict(sys.modules, stubs):
+                sys.modules.pop("plugin.adapter", None)
+                adapter_mod = importlib.import_module("plugin.adapter")
+                adapter = adapter_mod.AndoAdapter(types.SimpleNamespace(
+                    extra={
+                        "credential_mode": "invitation",
+                        "workspace_id": "workspace",
+                        "membership_id": "agent",
+                        "installer_id": "human",
+                    }
+                ))
+                with (
+                    patch.object(adapter_mod, "AndoTransport", Transport),
+                    patch.object(adapter_mod, "receive_inbox", receive),
+                    patch("plugin.connection.read_connection", return_value={}),
+                    patch.object(adapter_mod.asyncio, "sleep", lambda _delay: real_sleep(0)),
+                    self.assertLogs(adapter_mod.logger, "INFO") as logs,
+                ):
+                    self.assertTrue(await adapter.connect())
+                    await adapter.disconnect()
+                    self.assertEqual(len(checks), 3)
+
+                    # A longer setup outlasts connect's startup deadline. No
+                    # fatal error means Hermes queues the platform and calls
+                    # connect again, which must work once the workspace opens.
+                    opens_after = float("inf")
+                    with patch.object(
+                        adapter_mod.asyncio, "wait_for",
+                        lambda waiting, _timeout: real_wait_for(waiting, 0.05),
+                    ):
+                        self.assertFalse(await adapter.connect())
+                    self.assertEqual(adapter.fatal_errors, [])
+                    opens_after = 0
+                    self.assertTrue(await adapter.connect(is_reconnect=True))
+                    await adapter.disconnect()
+                sys.modules.pop("plugin.adapter", None)
+        self.assertEqual(adapter.fatal_errors, [])
+        self.assertIn("still being set up", logs.output[0])
+
     async def test_connect_records_the_plugin_version_this_gateway_loaded(self):
         import json
 
