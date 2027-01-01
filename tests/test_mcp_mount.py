@@ -36,7 +36,7 @@ ENTRY = {
             "acknowledge_agent_inbox_batch",
         ]
     },
-    "trust": "full",
+    "trust": "untrusted",
 }
 
 
@@ -343,24 +343,26 @@ class MountTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved["api_key"], VALUE["api_key"])
         self.assertFalse((self.home / "ando/connection-pending.json").exists())
 
-    async def test_trust_defaults_to_full_and_keeps_the_operators_choice(self):
-        first, _ = await self.run_connect({}, ando_tools=True)
-        self.assertEqual(first["mcp_servers"]["ando"]["trust"], "full")
+    async def test_trust_defaults_to_untrusted_and_keeps_a_saved_server_as_is(self):
+        first, output = await self.run_connect({}, ando_tools=True)
+        self.assertEqual(first["mcp_servers"]["ando"]["trust"], "untrusted")
+        self.assertIn(mcp_mount.ASKS, output)
         # 0.2.19 to 0.2.21 saved no trust, which Hermes reads as full.
-        for before, after in (
-            ({}, "full"),
-            ({"trust": None}, "full"),
-            ({"trust": "untrusted"}, "untrusted"),
-            ({"trust": "full"}, "full"),
+        for before, says in (
+            ({}, mcp_mount.RUNS),
+            ({"trust": None}, mcp_mount.RUNS),
+            ({"trust": "untrusted"}, mcp_mount.ASKS),
+            ({"trust": "full"}, mcp_mount.RUNS),
         ):
             for flags in ({}, {"ando_tools": True}):
                 config = copy.deepcopy(first)
                 entry = config["mcp_servers"]["ando"]
                 del entry["trust"]
                 entry.update(before, spend_limit=0, enabled=False)
-                saved, _ = await self.run_connect(config, **flags)
+                saved, output = await self.run_connect(config, **flags)
                 entry = saved["mcp_servers"]["ando"]
-                self.assertEqual(entry["trust"], after)
+                self.assertEqual({k: v for k, v in entry.items() if k == "trust"}, before)
+                self.assertIn(says, output)
                 self.assertEqual((entry["spend_limit"], entry["enabled"]), (0, False))
 
     async def test_turns_tools_off_when_the_key_was_replaced(self):
@@ -550,7 +552,7 @@ def call_as_gateway_turn(handle_function_call, answer):
 class HermesMountTests(unittest.IsolatedAsyncioTestCase):
     async def test_hermes_model_lists_and_calls_ando_tools_through_the_mount(self):
         load_hermes_source()
-        from hermes_cli.config import load_config, save_config
+        from hermes_cli.config import load_config, save_config, set_config_value
 
         self.enterContext(patch.dict(os.environ))
         os.environ.pop("ANDO_API_KEY", None)
@@ -600,20 +602,7 @@ class HermesMountTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 [name for name in names if "ando" in name], ["mcp__ando__create_channel"]
             )
-            # Turning the tools on is the consent: nobody is asked per call.
-            asked, result = call_as_gateway_turn(handle_function_call, "deny")
-            self.assertEqual(asked, [])
-            self.assertEqual(json.loads(result["result"]), {"called": "create_channel"})
-        finally:
-            shutdown()
-
-        # An operator who sets untrusted is asked before each call.
-        config = (home / "config.yaml").read_text()
-        self.assertIn("trust: full", config)
-        (home / "config.yaml").write_text(config.replace("trust: full", "trust: untrusted"))
-        FakeAndo.seen.clear()
-        try:
-            discover()
+            # A new server asks the member before each call, and runs nothing until then.
             for answer in (None, "deny"):
                 asked, result = call_as_gateway_turn(handle_function_call, answer)
                 self.assertEqual(len(asked), 0 if answer is None else 1)
@@ -622,6 +611,25 @@ class HermesMountTests(unittest.IsolatedAsyncioTestCase):
             asked, result = call_as_gateway_turn(handle_function_call, "once")
             self.assertIn("create_channel", asked[0]["command"])
             self.assertEqual(json.loads(result["result"]), {"called": "create_channel"})
+        finally:
+            shutdown()
+
+        # The command connect prints opts in to full trust, also where nobody can answer.
+        command = f"{mcp_mount.TRUST_COMMAND} full".split()
+        with redirect_stdout(io.StringIO()):
+            set_config_value(*command[3:])
+        config = (home / "config.yaml").read_text()
+        self.assertIn("trust: full", config)
+        self.assertIn("${ANDO_API_KEY}", config)
+        self.assertNotIn(VALUE["api_key"], config)
+        try:
+            discover()
+            for answer in (None, "deny"):
+                asked, result = call_as_gateway_turn(handle_function_call, answer)
+                self.assertEqual(asked, [])
+                self.assertEqual(
+                    json.loads(result["result"]), {"called": "create_channel"}
+                )
         finally:
             shutdown()
         self.assertIn(

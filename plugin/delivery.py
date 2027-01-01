@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import logging
+from datetime import datetime, timezone
 
 from . import files
 from .protocol import DeliveryBusy, SetupRequired, conversation_uuid, is_silent_reply, message_reference
@@ -141,7 +142,7 @@ class MessageDelivery:
         self.ordinal = 0
         self.disabled_names = set()
         # This turn's status messages: posted but never part of its reply.
-        self.status_messages = set()
+        self.status_messages = {}
         self.status_keys = {}
         # The newest message this turn posted, status or reply part.
         self.last_posted = None
@@ -372,9 +373,10 @@ class MessageDelivery:
                                     if part.get("markdown_content")
                                 ]
                                 break
-                            message_id = await self._post_past_newer(ref, tool, arguments)
-                            if message_id is None:
+                            receipt = await self._post_past_newer(ref, tool, arguments)
+                            if receipt is None:
                                 break
+                            message_id = self._message_id(receipt)
                             self.state.sent(ref["event_id"], ordinal, message_id)
                             self._save_seen_through(ref, message_id)
                             preserve_saved = False
@@ -403,7 +405,7 @@ class MessageDelivery:
             return
         self.active = ref
         self.ordinal = 0
-        self.status_messages = set()
+        self.status_messages = {}
         self.status_keys = {}
         self.last_posted = seen_through_message_id
         self.silent_completed = False
@@ -453,7 +455,7 @@ class MessageDelivery:
 
     def _end_turn(self):
         self.active = None
-        self.status_messages = set()
+        self.status_messages = {}
         self.status_keys = {}
         self.last_posted = None
         self.silent_completed = False
@@ -482,7 +484,7 @@ class MessageDelivery:
             seen_through,
         )
 
-    async def _post_past_newer(self, ref, tool, args):
+    async def _post_past_newer(self, ref, tool, args, *, save_seen=True):
         """Post a held reply anyway, confirming the newest thread message as seen.
 
         Only for a reply the agent cannot write again. Losing it is worse than
@@ -490,11 +492,15 @@ class MessageDelivery:
         """
         for _ in range(_CONFIRM_ATTEMPTS):
             _, newest = await latest_thread_context(self.transport, self._thread_item(ref))
-            self._save_seen_through(ref, newest)
-            try:
-                return self._message_id(
-                    await self.transport.call(tool, self._past_own_posts(tool, args))
+            if save_seen:
+                self._save_seen_through(ref, newest)
+                call_args = self._past_own_posts(tool, args)
+            else:
+                call_args = self._with_seen_through(
+                    tool, args, newest if newest is not None else self.last_posted
                 )
+            try:
+                return await self.transport.call(tool, call_args)
             except ToolError as exc:
                 if exc.reason != _THREAD_MOVED_ON:
                     raise
@@ -544,6 +550,14 @@ class MessageDelivery:
         value = result.get("message_id")
         if not isinstance(value, str) or not value:
             raise RuntimeError("Ando did not confirm the sent message")
+        return value
+
+    @staticmethod
+    def _sent_at(receipt):
+        value = receipt.get("created_at")
+        if isinstance(value, (int, float)):
+            sent = datetime.fromtimestamp(value / 1000, timezone.utc)
+            return sent.isoformat(timespec="milliseconds").replace("+00:00", "Z")
         return value
 
     @staticmethod
@@ -604,14 +618,18 @@ class MessageDelivery:
         if message_id:
             self._save_seen_through(self.active, message_id)
 
+    @staticmethod
+    def _with_seen_through(tool, args, seen_through):
+        if tool != "reply_to_message" or seen_through is None:
+            return args
+        return {**args, "seen_through_message_id": seen_through}
+
     def _past_own_posts(self, tool, args):
         # Ando holds a thread reply when anything was posted after the message
         # it answers, this turn's own status line or first part included, so
         # name the newest of them as seen. It stays out of the frozen
         # arguments: after a restart this turn may know a later post.
-        if tool != "reply_to_message" or self.last_posted is None:
-            return args
-        return {**args, "seen_through_message_id": self.last_posted}
+        return self._with_seen_through(tool, args, self.last_posted)
 
     def end_silently(self, chat_id):
         """Mark the active turn intentionally complete without posting to Ando."""
@@ -749,9 +767,10 @@ class MessageDelivery:
                     # The turn finishes first; never invent a sent message ID.
                     self._hold(ref, args["markdown_content"])
                     return None
-                message_id = await self._post_past_newer(ref, tool, args)
-                if message_id is None:
+                receipt = await self._post_past_newer(ref, tool, args)
+                if receipt is None:
                     raise
+                message_id = self._message_id(receipt)
             else:
                 message_id = self._message_id(result)
             self.state.sent(ref["event_id"], self.ordinal, message_id)
@@ -773,11 +792,20 @@ class MessageDelivery:
                 return message_id
             self.status_keys.pop(key, None)
         ref, tool, args = self._reply_call(chat_id, content)
-        message_id = self._message_id(
-            await self.transport.call(tool, self._past_own_posts(tool, args))
-        )
-        self.status_messages.add(message_id)
-        self._save_seen_through(ref, message_id)
+        posted_past_newer = False
+        try:
+            receipt = await self.transport.call(tool, self._past_own_posts(tool, args))
+        except ToolError as exc:
+            if exc.reason != _THREAD_MOVED_ON:
+                raise
+            receipt = await self._post_past_newer(ref, tool, args, save_seen=False)
+            if receipt is None:
+                raise
+            posted_past_newer = True
+        message_id = self._message_id(receipt)
+        self.status_messages[message_id] = self._sent_at(receipt)
+        if not posted_past_newer:
+            self._save_seen_through(ref, message_id)
         if key is not None:
             self.status_keys[key] = message_id
         return message_id
@@ -798,7 +826,7 @@ class MessageDelivery:
     async def delete_status(self, chat_id, message_id):
         self._own_status(chat_id, message_id)
         await self.transport.call("delete_message", {"message_id": message_id})
-        self.status_messages.discard(message_id)
+        self.status_messages.pop(message_id, None)
 
     def chat_id(self, ref):
         # Hermes only namespaces Slack by scope_id, so namespace our chat ID explicitly.

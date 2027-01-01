@@ -2,6 +2,9 @@
 
 
 def register(ctx):
+    from .mcp_mount import migrate_legacy_staging_mount
+
+    migrate_legacy_staging_mount()
     from .adapter import register as register_adapter
 
     register_adapter(ctx)

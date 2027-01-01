@@ -393,6 +393,92 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
             **overrides,
         }
 
+    async def assert_item_failure_is_isolated(self, item, failed_tool, failed_message=None):
+        original = self.transport.call
+        unavailable = True
+        second = self.message_item(
+            event_id="inbox-next", message_id="message-next",
+            recovery={"tool": "get_message", "arguments": {"message_id": "message-next"}},
+        )
+
+        async def failing_read(name, args):
+            if name == "get_agent_inbox":
+                return {"items": [item, second], "page": {"has_more": False}}
+            if unavailable and name == failed_tool and (
+                failed_message is None or args.get("message_id") == failed_message
+            ):
+                raise ToolError("Temporary backend error")
+            return await original(name, args)
+
+        self.transport.call = failing_read
+        with self.assertLogs("plugin.inbox", "WARNING"):
+            await self.inbox.sweep()
+        self.assertEqual(len(self.turns), 1)
+        self.assertTrue(self.state.completed("message:message-next"))
+        states = [args["state"] for name, args in self.transport.calls
+                  if name == "acknowledge_agent_inbox_item"
+                  and args["event_id"] == item["event_id"]]
+        self.assertEqual(states, ["in_progress"])
+        sends = [args for name, args in self.transport.calls
+                 if name in {"send_message", "reply_to_message"}]
+        self.assertEqual(len(sends), 1)
+        unavailable = False
+        await self.inbox.sweep()
+        self.assertEqual(len(self.turns), 2)
+        states = [args["state"] for name, args in self.transport.calls
+                  if name == "acknowledge_agent_inbox_item"
+                  and args["event_id"] == item["event_id"]]
+        self.assertEqual(states[-1], "handled")
+
+    async def test_message_source_error_does_not_block_sweep(self):
+        await self.assert_item_failure_is_isolated(
+            self.message_item(), "get_message", "message-2"
+        )
+
+    async def test_message_thread_root_error_does_not_block_sweep(self):
+        await self.assert_item_failure_is_isolated(
+            self.message_item(thread_root_message_id="root"), "get_message", "root"
+        )
+
+    async def test_grouped_history_error_does_not_block_sweep(self):
+        await self.assert_item_failure_is_isolated(
+            copy.deepcopy(ITEM), "get_messages_by_time_range"
+        )
+
+    async def test_summary_thread_root_error_does_not_block_sweep(self):
+        await self.assert_item_failure_is_isolated(
+            self.summary_item(thread_root_message_id="root"), "get_message", "root"
+        )
+
+    async def test_check_back_thread_root_error_does_not_block_sweep(self):
+        await self.assert_item_failure_is_isolated(
+            self.check_back_item(thread_root_message_id="root"), "get_message", "root"
+        )
+
+    async def test_card_press_thread_root_error_does_not_block_sweep(self):
+        await self.assert_item_failure_is_isolated(
+            self.card_press_item(thread_root_message_id="root"), "get_message", "root"
+        )
+
+    async def test_sweep_keeps_setup_required_fatal(self):
+        original = self.transport.call
+
+        async def invalid_source(name, args):
+            if name == "get_agent_inbox":
+                return {"items": [self.message_item(), self.message_item(event_id="next")],
+                        "page": {"has_more": False}}
+            if name == "get_message":
+                raise SetupRequired("Ando returned a different source message")
+            return await original(name, args)
+
+        self.transport.call = invalid_source
+        with self.assertRaises(SetupRequired):
+            await self.inbox.sweep()
+        self.assertEqual(self.turns, [])
+        states = [args["event_id"] for name, args in self.transport.calls
+                  if name == "acknowledge_agent_inbox_item"]
+        self.assertEqual(states, [ITEM["event_id"]])
+
     async def test_message_item_starts_a_turn_and_is_handled(self):
         item = self.message_item()
         original = self.transport.call
@@ -842,6 +928,7 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
             if name == "get_message" and args["message_id"] == "message-approve":
                 result["data"]["thread_root_id"] = "root"
                 result["data"]["content"] = "/approve"
+                result["data"]["created_at"] = "2026-01-01T00:00:01.000Z"
             return result
 
         self.transport.call = threaded
@@ -854,7 +941,7 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
             "kind": "channel",
         }
         self.delivery.last_posted = "status-prompt"
-        armed = ("message:message-2", set())
+        armed = ("message:message-2", ("", "status-prompt"))
         self.inbox.armed = armed
 
         async def approval(ref, message):
@@ -897,6 +984,7 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
             if name == "get_message" and args["message_id"] == "message-approve":
                 result["data"]["thread_root_id"] = "message-2"
                 result["data"]["content"] = "/approve"
+                result["data"]["created_at"] = "2026-01-01T00:00:01.000Z"
             return result
 
         self.transport.call = threaded
@@ -922,7 +1010,7 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ref["thread_id"], "message-2")
         self.delivery.active = {**ref, "kind": "channel"}
         self.delivery.last_posted = "status-prompt"
-        armed = ("message:message-2", set())
+        armed = ("message:message-2", ("", "status-prompt"))
         self.inbox.armed = armed
 
         async def approval(ref, message):
@@ -1119,6 +1207,7 @@ class ApprovalTransport(FakeTransport):
                     "conversation_id": "conversation",
                     "authorWorkspaceMembershipId": "human",
                     "content": self.content[args["message_id"]],
+                    "created_at": f"2026-01-01T00:00:0{args['message_id'].rsplit('-', 1)[-1]}.000Z",
                 }
             }
         return await super().call(name, args)
@@ -1137,7 +1226,8 @@ class ApprovalReplyTests(unittest.IsolatedAsyncioTestCase):
         self.tmp.cleanup()
 
     def receiver(
-        self, transport, reply_after_prompt=None, wait=5, more_replies=(), next_prompt_reply=None
+        self, transport, reply_after_prompt=None, wait=5, more_replies=(), next_prompt_reply=None,
+        reply_before_prompt=None,
     ):
         from plugin.protocol import approval_command
 
@@ -1147,10 +1237,15 @@ class ApprovalReplyTests(unittest.IsolatedAsyncioTestCase):
                 # Hermes posts its approval prompt and the member answers at
                 # once, before the prompt is even armed.
                 async def post():
+                    if reply_before_prompt:
+                        transport.content["message-early"] = reply_before_prompt
                     if reply_after_prompt:
                         transport.content["message-3"] = reply_after_prompt
                     for index, reply in enumerate(more_replies, 4):
                         transport.content[f"message-{index}"] = reply
+
+                    delivery.status_messages["message-2"] = "2026-01-01T00:00:02.000Z"
+                    return "message-2"
 
                 await inbox.arm_approvals(post)
                 inbox.wake()
@@ -1170,6 +1265,9 @@ class ApprovalReplyTests(unittest.IsolatedAsyncioTestCase):
                     # member answers, before this answer returns.
                     async def post():
                         transport.content["message-9"] = next_prompt_reply
+
+                        delivery.status_messages["message-8"] = "2026-01-01T00:00:08.000Z"
+                        return "message-8"
 
                     await inbox.arm_approvals(post)
                     return
@@ -1284,6 +1382,37 @@ class ApprovalReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.approved.is_set())
         # The earlier "yes" is answered as an ordinary message after the turn.
         self.assertEqual(self.turns, ["Send the email", "yes"])
+
+    async def test_command_arriving_during_prompt_posting_cannot_approve(self):
+        transport = ApprovalTransport({"message-1": "Send the email"})
+        inbox = self.receiver(transport, wait=0.05, reply_before_prompt="/approve")
+        original = transport.call
+
+        async def posting(name, args):
+            result = await original(name, args)
+            if name == "get_message" and args["message_id"] == "message-early":
+                result["data"]["created_at"] = "2026-01-01T00:00:01.500Z"
+            return result
+
+        transport.call = posting
+        await inbox.sweep()
+        self.assertFalse(self.approved.is_set())
+        self.assertEqual(self.answers, [])
+
+    async def test_prompt_is_armed_from_its_send_receipt_without_another_read(self):
+        transport = ApprovalTransport({"message-1": "Send the email"})
+        inbox = self.receiver(transport, reply_after_prompt="/approve")
+        original = transport.call
+
+        async def prompt_unreadable(name, args):
+            if name == "get_message" and args["message_id"] == "message-2":
+                raise ToolError("Unavailable", "internal_error")
+            return await original(name, args)
+
+        transport.call = prompt_unreadable
+        await inbox.sweep()
+        self.assertTrue(self.approved.is_set())
+        self.assertEqual(self.answers, ["/approve"])
 
     async def test_ordinary_reply_waits_for_the_turn(self):
         transport = ApprovalTransport({"message-1": "Send the email"})

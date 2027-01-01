@@ -14,7 +14,7 @@ import os
 from pathlib import Path
 import re
 
-from .connection import ENVIRONMENTS, private_write
+from .connection import ENVIRONMENTS, LEGACY_STAGING_MCP_URL, private_write
 from .protocol import SetupRequired
 
 SERVER = "ando"
@@ -37,18 +37,59 @@ RECEIVER_TOOLS = (
     "acknowledge_agent_inbox_item",
     "acknowledge_agent_inbox_batch",
 )
-# Turning the tools on is the operator's consent, and only the installer can
-# start turns by default, so Hermes does not ask again before each call. Saved
-# explicitly so config.yaml shows it; an operator's own value is kept.
-TRUST = "full"
+# A new server starts untrusted, so Hermes asks the member who connected the
+# agent before each call; `full` is the operator's own separate choice. A
+# server saved earlier keeps its value, including none, which Hermes reads as
+# full.
+TRUST = "untrusted"
+TRUST_COMMAND = "hermes config set mcp_servers.ando.trust"
 TRADEOFF = (
     "Ando tools act as this agent, so anyone allowed to start a turn "
     "(extra.allowed_users; new profiles admit only the member who connected the "
-    "agent) can have Hermes read, post and change things in Ando as this agent. "
-    "Hermes runs them without asking unless mcp_servers.ando.trust is set to "
-    "untrusted."
+    "agent) can have Hermes read, post and change things in Ando as this agent."
 )
-MCP_URLS = {endpoints[0] for endpoints in ENVIRONMENTS.values()}
+ASKS = (
+    "While Hermes's approvals are on, it asks the member who connected the agent "
+    "before each call (before Hermes 1.0, not for tools marked read-only) and "
+    "refuses calls nobody can answer, such as in a scheduled job. To let it run "
+    f"them without asking, run `{TRUST_COMMAND} full`."
+)
+RUNS = (
+    "Hermes runs them without asking first. To have its approvals cover them, run "
+    f"`{TRUST_COMMAND} {TRUST}`."
+)
+MCP_URLS = {endpoints[0] for endpoints in ENVIRONMENTS.values()} | {
+    LEGACY_STAGING_MCP_URL
+}
+
+
+def migrate_legacy_staging_mount(load_config=None, save_config=None):
+    """Rewrite a plugin-owned legacy Render staging MCP URL on startup."""
+    if load_config is None or save_config is None:
+        try:
+            from hermes_cli.config import (
+                load_config as _load_config,
+                save_config as _save_config,
+            )
+        except Exception:
+            return False
+        load_config = load_config or _load_config
+        save_config = save_config or _save_config
+    try:
+        config = load_config()
+    except Exception:
+        return False
+    if not isinstance(config, dict) or not mounted(config):
+        return False
+    entry = _entry(config)
+    if entry.get("url") != LEGACY_STAGING_MCP_URL:
+        return False
+    entry["url"] = ENVIRONMENTS["staging-agents.ando.so"][0]
+    try:
+        save_config(config)
+    except Exception:
+        return False
+    return True
 
 
 def _hermes_env():
@@ -77,9 +118,7 @@ def _profile_key(home, env):
 
 def server_entry(connection, existing=None):
     """The plugin's server, keeping an operator's other settings and exclusions."""
-    entry = dict(existing or {})
-    if entry.get("trust") is None:
-        entry["trust"] = TRUST
+    entry = {"trust": TRUST} if existing is None else dict(existing)
     entry["url"] = connection["mcp_url"]
     entry["headers"] = {**(entry.get("headers") or {}), "Authorization": AUTHORIZATION}
     tools = dict(entry.get("tools") or {})
@@ -115,6 +154,11 @@ def mounted(config):
         and isinstance(entry, dict)
         and entry.get("url") in MCP_URLS
     )
+
+
+def approval(config):
+    """Whether Hermes asks before running the mounted server's tools."""
+    return RUNS if _entry(config).get("trust") in (None, "full") else ASKS
 
 
 def unmanaged(config):

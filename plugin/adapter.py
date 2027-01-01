@@ -32,12 +32,18 @@ from .state import DeliveryState, receiver_marker
 from .transport import (
     CLIENT_INFO,
     AndoTransport,
+    ToolError,
     listen,
     receive_inbox,
     workspace_not_open,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _error_label(exc):
+    detail = (exc.reason or exc.code) if isinstance(exc, ToolError) else None
+    return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
 
 # How long a new turn waits for the previous one in its session to wind down.
 _SESSION_RELEASE_SECONDS = 30
@@ -531,9 +537,11 @@ class AndoAdapter(BasePlatformAdapter):
         except DeliveryBusy as exc:
             return SendResult(success=False, error=str(exc), retryable=False)
         except Exception as exc:
+            label = _error_label(exc)
+            logger.warning("Ando send failed (%s)", label)
             return SendResult(
                 success=False,
-                error=f"Ando send failed ({type(exc).__name__})",
+                error=f"Ando send failed ({label})",
                 retryable=False,
             )
 
@@ -550,9 +558,11 @@ class AndoAdapter(BasePlatformAdapter):
             )
             return SendResult(success=True, message_id=message_id)
         except Exception as exc:
+            label = _error_label(exc)
+            logger.warning("Ando status failed (%s)", label)
             return SendResult(
                 success=False,
-                error=f"Ando status failed ({type(exc).__name__})",
+                error=f"Ando status failed ({label})",
                 retryable=False,
             )
 
@@ -572,9 +582,11 @@ class AndoAdapter(BasePlatformAdapter):
             await self._delivery.edit_status(chat_id, message_id, content)
             return SendResult(success=True, message_id=message_id)
         except Exception as exc:
+            label = _error_label(exc)
+            logger.warning("Ando edit failed (%s)", label)
             return SendResult(
                 success=False,
-                error=f"Ando edit failed ({type(exc).__name__})",
+                error=f"Ando edit failed ({label})",
                 retryable=False,
             )
 

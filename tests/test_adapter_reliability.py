@@ -407,6 +407,39 @@ class AdapterReliabilityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("parse_target_ref_fn", recorded[1])
                 sys.modules.pop("plugin.adapter", None)
 
+    async def test_send_and_status_log_tool_error_reason(self):
+        from plugin.transport import ToolError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stubs = _stub_hermes_modules(Path(tmp))
+            with patch.dict(sys.modules, stubs):
+                sys.modules.pop("plugin.adapter", None)
+                adapter_mod = importlib.import_module("plugin.adapter")
+                adapter = adapter_mod.AndoAdapter(types.SimpleNamespace(extra={}))
+
+                class FailingDelivery:
+                    active = None
+
+                    async def send_status(self, *_args, **_kwargs):
+                        raise ToolError("Held", "conflict", "newer_thread_messages")
+
+                adapter._delivery = FailingDelivery()
+                with self.assertLogs(adapter_mod.logger, "WARNING") as logs:
+                    send_result = await adapter.send(
+                        "chat-1", "Approve?", metadata={"is_approval_prompt": True}
+                    )
+                    status_result = await adapter.send_or_update_status(
+                        "chat-1", "beat", "Working..."
+                    )
+                sys.modules.pop("plugin.adapter", None)
+
+        self.assertFalse(send_result.success)
+        self.assertIn("newer_thread_messages", send_result.error)
+        self.assertFalse(status_result.success)
+        self.assertIn("newer_thread_messages", status_result.error)
+        self.assertTrue(any("newer_thread_messages" in line for line in logs.output))
+        self.assertEqual(len(logs.output), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
