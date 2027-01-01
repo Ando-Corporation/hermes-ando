@@ -211,26 +211,20 @@ class InboxRecovery:
             args = {**args, "cursor": cursor}
 
     async def arm_approvals(self, post):
-        """Post Hermes's approval prompt so only replies sent after it can answer.
-
-        The replies already waiting are read before the prompt is posted, so a
-        member's quick answer can never land among them.
-        """
+        """Post Hermes's approval prompt so only later replies can answer."""
         active = self.delivery.active
         if self.approval is None or active is None:
             return await post()
         self.armed = None
-        try:
-            waiting = await self.pending_replies(active["conversation_id"])
-        except Exception as exc:  # noqa: BLE001 - unarmed, replies wait for the turn
-            logger.warning(
-                "Ando could not prepare approval replies (%s); they wait for the turn",
-                type(exc).__name__,
-            )
-            return await post()
         posted = await post()
-        self.armed = (active["event_id"], {item["message_id"] for item in waiting})
-        # A reply can arrive before the prompt is armed; look once now.
+        created_at = self.delivery.status_messages.get(posted)
+        if not isinstance(created_at, str) or not created_at:
+            logger.warning(
+                "Ando sent approval prompt %s without its time; replies wait for the turn",
+                posted,
+            )
+            return posted
+        self.armed = (active["event_id"], (created_at, posted))
         self.wake()
         return posted
 
@@ -242,9 +236,8 @@ class InboxRecovery:
                 armed = self.armed
                 if active is None or armed is None or armed[0] != active["event_id"]:
                     return
-                earlier = armed[1] | {active["message_id"]}
                 for item in await self.pending_replies(active["conversation_id"]):
-                    if item["message_id"] in earlier:
+                    if item["message_id"] == active["message_id"]:
                         continue
                     # One reply answers one prompt. A later prompt arms anew
                     # and wakes this loop, so scan again for replies to it.
@@ -268,6 +261,13 @@ class InboxRecovery:
         if message.get("id") != item["message_id"] or message.get(
             "conversation_id"
         ) != item["conversation_id"]:
+            return False
+        created_at = message.get("created_at")
+        if (
+            not isinstance(created_at, str)
+            or not created_at
+            or (created_at, message["id"]) <= armed[1]
+        ):
             return False
         ref = {
             "message_id": item["message_id"],
@@ -323,28 +323,34 @@ class InboxRecovery:
             while True:
                 result = await self.transport.call("get_agent_inbox", args)
                 for item in result["items"]:
-                    if is_read_inbox_item(item):
-                        continue
-                    if is_reaction_notice(item, self.delivery.membership_id):
-                        await self.retire_reaction_notice(item)
-                        continue
-                    if item.get("type") in {
-                        "mention",
-                        "direct_message",
-                        "reply",
-                        "notice",
-                    } and item.get("message_id"):
-                        found += 1
-                        await self.handle(item)
-                    elif item.get("type") == CALL_SUMMARY_READY:
-                        found += 1
-                        await self.handle_call_summary(item)
-                    elif item.get("type") == CHECK_BACK_DUE:
-                        found += 1
-                        await self.handle_check_back(item)
-                    elif item.get("type") == CARD_PRESS:
-                        found += 1
-                        await self.handle_card_press(item)
+                    try:
+                        if is_read_inbox_item(item):
+                            continue
+                        if is_reaction_notice(item, self.delivery.membership_id):
+                            await self.retire_reaction_notice(item)
+                            continue
+                        if item.get("type") in {
+                            "mention",
+                            "direct_message",
+                            "reply",
+                            "notice",
+                        } and item.get("message_id"):
+                            found += 1
+                            await self.handle(item)
+                        elif item.get("type") == CALL_SUMMARY_READY:
+                            found += 1
+                            await self.handle_call_summary(item)
+                        elif item.get("type") == CHECK_BACK_DUE:
+                            found += 1
+                            await self.handle_check_back(item)
+                        elif item.get("type") == CARD_PRESS:
+                            found += 1
+                            await self.handle_card_press(item)
+                    except ToolError:
+                        logger.warning(
+                            "Ando inbox item %s could not be processed; leaving item for retry",
+                            item.get("event_id"),
+                        )
                 page = result["page"]
                 if not page["has_more"]:
                     break

@@ -78,7 +78,7 @@ def setup_parser(parser):
         const=True,
         default=None,
         help="Give the Hermes model Ando's tools through Hermes's MCP client. "
-        + mcp_mount.TRADEOFF,
+        + f"{mcp_mount.TRADEOFF} {mcp_mount.ASKS}",
     )
     tools.add_argument(
         "--no-ando-tools",
@@ -347,8 +347,8 @@ def print_ando_tools(config, requested):
     if mcp_mount.mounted(config):
         print(
             "Ando tools are on for the Hermes model when the gateway next starts. "
-            + mcp_mount.TRADEOFF
-            + " Turn them off with `hermes ando connect --no-ando-tools`."
+            f"{mcp_mount.TRADEOFF} {mcp_mount.approval(config)} "
+            "Turn them off with `hermes ando connect --no-ando-tools`."
         )
     elif mcp_mount.unmanaged(config):
         print(
@@ -361,7 +361,7 @@ def print_ando_tools(config, requested):
         print(
             "Ando tools are off: the model replies through this plugin but cannot call "
             "Ando's tools. To turn them on, run `hermes ando connect --ando-tools`. "
-            + mcp_mount.TRADEOFF
+            f"{mcp_mount.TRADEOFF} {mcp_mount.ASKS}"
         )
 
 

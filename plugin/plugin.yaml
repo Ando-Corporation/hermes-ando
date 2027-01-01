@@ -1,7 +1,7 @@
 name: ando-platform
 label: Ando
 kind: platform
-version: 0.2.23
+version: 0.2.24
 description: Receive Ando messages in a persistent Hermes gateway and reply as your invited agent.
 author: Ando
 # Hermes skips a plugin outside this range, which takes the agent offline. The

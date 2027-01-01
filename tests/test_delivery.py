@@ -86,7 +86,10 @@ class FakeTransport:
                 raise OSError("uncertain network result")
             if "idempotency_key" not in args:
                 self.posted += 1
-                return {"message_id": f"status-{self.posted}"}
+                return {
+                    "message_id": f"status-{self.posted}",
+                    "created_at": 1767225600000 + self.posted,
+                }
             return {"message_id": "reply-1"}
         if name in {"edit_message", "delete_message"}:
             return {"ok": True, "message_id": args["message_id"]}
@@ -537,6 +540,80 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         await self.delivery().handle(event(thread="root"))
         self.assertEqual(len(prompts), 2)
         self.assertTrue(self.state.completed("event-1"))
+
+    async def test_a_held_status_posts_past_newer_messages_and_still_holds_the_final_reply(
+        self,
+    ):
+        self.thread_moves_on()
+        prompts = []
+        status_ids = []
+
+        async def dispatch(ref, message, disabled):
+            prompts.append(message["content"])
+            chat = delivery.chat_id(ref)
+            if len(prompts) == 1:
+                status_ids.append(await delivery.send_status(chat, "Approve command?"))
+                self.assertEqual(
+                    delivery.status_messages, {"status-1": "2026-01-01T00:00:00.001Z"}
+                )
+                self.assertIsNone(delivery.last_posted)
+                self.assertIsNone(self.state.get("seen_through:event-1"))
+                await delivery.send(chat, "First answer")
+            else:
+                await delivery.send(chat, "Updated answer")
+
+        delivery = self.delivery(dispatch)
+        await delivery.handle(event(thread="root"))
+        self.assertEqual(status_ids, ["status-1"])
+        self.assertEqual(
+            self.replies_sent(),
+            [
+                ("Approve command?", None),
+                ("Approve command?", "newer-1"),
+                ("First answer", None),
+                ("Updated answer", "newer-1"),
+            ],
+        )
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("Posted newer-1", prompts[1])
+        self.assertIn("First answer", prompts[1])
+        self.assertTrue(self.state.completed("event-1"))
+
+    async def test_a_held_status_retries_until_the_thread_settles_and_raises_if_not(self):
+        self.thread_moves_on(times=2)
+
+        async def dispatch(ref, message, disabled):
+            chat = delivery.chat_id(ref)
+            if ref["event_id"] == "event-1":
+                status_id = await delivery.send_status(chat, "Approve command?")
+                self.assertEqual(status_id, "status-1")
+                await delivery.send(chat, "First")
+            else:
+                await delivery.send(chat, "Second")
+
+        delivery = self.delivery(dispatch)
+        await delivery.handle(event(thread="root"))
+        self.assertEqual(
+            self.replies_sent(),
+            [
+                ("Approve command?", None),
+                ("Approve command?", "newer-1"),
+                ("Approve command?", "newer-2"),
+                ("First", None),
+                ("Second", "newer-2"),
+            ],
+        )
+
+        self.thread_moves_on(times=100)
+
+        async def unsettled(ref, message, disabled):
+            await delivery_unsettled.send_status(delivery_unsettled.chat_id(ref), "Approve?")
+
+        delivery_unsettled = self.delivery(unsettled)
+        with self.assertRaises(ToolError) as raised:
+            await delivery_unsettled.handle(event("event-2", "message-2", thread="root"))
+        self.assertEqual(raised.exception.reason, "newer_thread_messages")
+        self.assertIsNone(self.state.get("seen_through:event-2"))
 
     async def test_the_second_answer_may_stay_silent(self):
         self.thread_moves_on()

@@ -19,10 +19,11 @@ from .protocol import SetupRequired
 ENVIRONMENTS = {
     "agents.ando.so": ("https://mcp.ando.so/mcp", "https://api.ando.so"),
     "staging-agents.ando.so": (
-        "https://ando-mcp-staging.onrender.com/mcp",
-        "https://ando-backend-staging.onrender.com",
+        "https://industrious-crocodile-711.convex.site/mcp",
+        "https://industrious-crocodile-711.convex.site",
     ),
 }
+LEGACY_STAGING_MCP_URL = "https://ando-mcp-staging.onrender.com/mcp"
 
 
 def private_write(path, value):
@@ -55,6 +56,8 @@ def read_connection(path):
         raise SetupRequired(
             "Ando credentials file is corrupted; run `hermes ando connect` to restore it"
         ) from None
+    if isinstance(value, dict) and value.get("mcp_url") == LEGACY_STAGING_MCP_URL:
+        value["mcp_url"] = ENVIRONMENTS["staging-agents.ando.so"][0]
     validate_connection(value)
     return value
 
@@ -87,15 +90,21 @@ def api_origin(connection):
 
 def realtime_endpoint(connection):
     origin = api_origin(connection)
-    prefix = "v1" if origin == "https://api.ando.so" else "api/v1"
+    if origin == "https://api.ando.so":
+        prefix = "v1"
+    elif origin.endswith(".convex.site"):
+        prefix = "public-api/v1"
+    else:
+        prefix = "api/v1"
     return f"{origin}/{prefix}/realtime/connections"
 
 
 def websocket_origin(connection):
+    origin = api_origin(connection)
     return (
         "https://realtime.ando.so"
-        if api_origin(connection) == "https://api.ando.so"
-        else api_origin(connection)
+        if origin == "https://api.ando.so" or origin.endswith(".convex.site")
+        else origin
     )
 
 
@@ -153,6 +162,8 @@ async def redeem_invitation(url_text, name, path, client):
     # Retain a successful one-time response even if a newer server contract
     # prevents this version from configuring it. Never print that response.
     private_write(path.with_name("redemption-pending.json"), value)
+    if isinstance(value, dict) and value.get("mcp_url") == LEGACY_STAGING_MCP_URL:
+        value["mcp_url"] = ENVIRONMENTS["staging-agents.ando.so"][0]
     validate_connection(value)
     if value["mcp_url"] != ENVIRONMENTS[url.netloc][0]:
         raise SetupRequired("Invitation environment mismatch")

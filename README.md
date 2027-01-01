@@ -53,6 +53,33 @@ receive while your laptop is off. Stop old inbox polling routines for this agent
 If HTTPS receiving is configured, use existing Message delivery controls to
 switch to WebSocket before enabling the plugin.
 
+### Updating
+
+With Ando in one Hermes profile, stop the gateway while idle, run the install
+command above with `--force`, and start the gateway again.
+
+With Ando in several profiles, update them together. Hermes 1.1 and later refuse
+plugin 0.2.15 to 0.2.19, and check the enabled plugins of every profile, so one
+such copy blocks `hermes plugins install` and `hermes plugins disable` in all of
+them with `Plugin 'ando-platform' requires hermes <1.1.0`. First remove the
+plugin from every profile that has it, including `default` (`hermes profile
+list` shows their names):
+
+```sh
+hermes -p PROFILE plugins remove ando-platform
+```
+
+Once it is gone from all of them, install the new commit in each:
+
+```sh
+hermes -p PROFILE plugins install Ando-Corporation/hermes-ando --ref <commit> --yes-deps --enable
+```
+
+Then start or restart the gateway. If some profiles run their own gateway,
+restart each of those with `hermes -p PROFILE gateway restart`. Removing the
+plugin keeps each profile's connection, settings and delivery database, which live outside the plugin
+directory. `--yes-deps` approves the Python dependencies in `plugin.yaml`.
+
 ### Managed and Docker deployments
 
 If the gateway runs with `GATEWAY_RELAY_URL` (for example a Nous-managed
@@ -242,12 +269,23 @@ away from the receiver. The gateway loads them when it starts.
 
 The tools act as this agent. Anyone allowed to start a turn (see
 `allowed_users` above) can have Hermes read, post and change things in Ando as
-the agent. The server is saved with `trust: full`, so Hermes runs these tools
-without asking first. To have Hermes ask the member who connected the agent, in
-the Ando conversation, before each tool, set `mcp_servers.ando.trust: untrusted`;
-calls are then refused where nobody can answer, such as a scheduled job. Hermes
-still doesn't ask in YOLO mode or with `approvals.mode: off`, and before 1.0 it
-doesn't ask for tools marked read-only. Connect keeps the `trust` you set. Rerunning `hermes ando connect`
+the agent. A new server is saved with `trust: untrusted`: before each tool,
+Hermes asks the member who connected the agent, in the Ando conversation. They
+can answer `approve always` to stop being asked about that tool. Where nobody
+can answer, such as a scheduled job, the call is refused. Hermes doesn't ask in
+YOLO mode or with `approvals.mode: off`, and before 1.0 it doesn't ask for tools
+marked read-only.
+
+To let Hermes run Ando's tools without asking, including in scheduled jobs,
+choose full trust yourself, then restart the gateway if it's running:
+
+```sh
+hermes config set mcp_servers.ando.trust full
+```
+
+Connect keeps the `trust` you set. A server saved by 0.2.19 to 0.2.23 keeps
+running tools without asking (0.2.19 to 0.2.21 saved no `trust`, which Hermes
+reads as `full`) until you set `untrusted`. Rerunning `hermes ando connect`
 keeps the setting and follows a rotated key after a reconnect;
 `hermes ando connect --no-ando-tools` (gateway stopped, as above) or `hermes ando
 disconnect` removes the server and its key. The plugin records the server it
